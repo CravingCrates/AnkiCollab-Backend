@@ -11,11 +11,11 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use axum::{extract::State, http::StatusCode, Json};
 use axum_client_ip::ClientIp;
-use chrono::{Duration, Utc};
 use std::fmt::Write;
 use std::sync::{Arc, LazyLock};
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, SignedDuration};
 use tokio::sync::Semaphore;
-use tokio::time;
 use uuid::Uuid;
 
 use md5::{Digest, Md5};
@@ -903,12 +903,14 @@ pub async fn cleanup_orphaned_media(state: Arc<AppState>) -> Result<(), (StatusC
 
 // Spawn a background task to periodically clean up orphaned media
 pub fn start_cleanup_task(state: Arc<AppState>) {
-    let cleanup_interval = Duration::hours(4).to_std().unwrap();
+    let cleanup_interval = tokio::time::Duration::from_hours(4);
 
     let orphan_clone = state.clone();
     tokio::spawn(async move {
-        let mut interval =
-            time::interval_at(time::Instant::now() + cleanup_interval, cleanup_interval);
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + cleanup_interval,
+            cleanup_interval,
+        );
 
         loop {
             interval.tick().await;
@@ -927,7 +929,7 @@ pub fn start_cleanup_task(state: Arc<AppState>) {
     // Add bulk upload cleanup
     let bulk_state = state;
     tokio::spawn(async move {
-        let mut interval = time::interval_at(
+        let mut interval = tokio::time::interval_at(
             crate::next_utc_time_instant(3, 30),
             tokio::time::Duration::from_hours(24),
         );
@@ -3388,8 +3390,8 @@ pub async fn get_media_manifest(
         })?;
 
     // Create the manifest data
-    let now = Utc::now();
-    let expires_at = now + Duration::minutes(PRESIGNED_URL_EXPIRATION as i64);
+    let now = OffsetDateTime::now_utc();
+    let expires_at = now + SignedDuration::minutes(PRESIGNED_URL_EXPIRATION as i64);
 
     let length_vec = media_rows.len() as u32;
     let mut file_entries: Vec<MediaDownloadItem> =
@@ -3451,7 +3453,12 @@ pub async fn get_media_manifest(
     let response = MediaManifestResponse {
         files: file_entries,
         file_count: length_vec as i32,
-        expires_at: expires_at.to_rfc3339(),
+        expires_at: expires_at.format(&Rfc3339).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error".to_string(),
+            )
+        })?,
     };
 
     Ok(Json(response))

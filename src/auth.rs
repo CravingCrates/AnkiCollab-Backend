@@ -1,12 +1,11 @@
 use axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
-use chrono::serde::ts_seconds;
-use chrono::{DateTime, Duration, Utc};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration};
 
 use crate::database;
 
@@ -21,8 +20,8 @@ const REFRESH_TOKEN_EXPIRY_DAYS: i64 = 90;
 pub struct AuthResponse {
     pub token: String,
     pub refresh_token: String,
-    #[serde(with = "ts_seconds")]
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "time::serde::timestamp")]
+    pub expires_at: OffsetDateTime,
     pub user_id: i32,
 }
 
@@ -222,9 +221,9 @@ pub async fn generate_tokens(
     let access_token_hash = hash_token(&access_token);
     let refresh_token_hash = hash_token(&refresh_token);
 
-    let now = Utc::now();
-    let access_expires = now + Duration::days(ACCESS_TOKEN_EXPIRY_DAYS);
-    let refresh_expires = now + Duration::days(REFRESH_TOKEN_EXPIRY_DAYS);
+    let now = OffsetDateTime::now_utc();
+    let access_expires = now + SignedDuration::days(ACCESS_TOKEN_EXPIRY_DAYS);
+    let refresh_expires = now + SignedDuration::days(REFRESH_TOKEN_EXPIRY_DAYS);
 
     client
         .execute(
@@ -629,5 +628,21 @@ mod tests {
             user_hash_from_username("alice"),
             "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90"
         );
+    }
+
+    #[test]
+    fn auth_response_serializes_expires_at_as_unix_timestamp() {
+        let expires_at =
+            OffsetDateTime::from_unix_timestamp(1_795_187_579).expect("valid unix timestamp");
+        let response = AuthResponse {
+            token: "access".to_string(),
+            refresh_token: "refresh".to_string(),
+            expires_at,
+            user_id: 7,
+        };
+
+        let parsed: serde_json::Value =
+            serde_json::to_value(&response).expect("AuthResponse should serialize");
+        assert_eq!(parsed["expires_at"].as_i64(), Some(1_795_187_579));
     }
 }

@@ -9,8 +9,8 @@ use axum::{
     routing::get,
     Router,
 };
-use chrono::Utc;
 use serde::Deserialize;
+use time::OffsetDateTime;
 use tokio_util::io::ReaderStream;
 
 use crate::cache_manager::deck_cache_bucket;
@@ -115,7 +115,7 @@ async fn register_token_use(
     max_uses: u8,
 ) -> Result<(), (StatusCode, String)> {
     let mut cache = state.cache_token_replay_cache.lock().await;
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     cache.retain(|_, (expiry, _)| *expiry >= now);
 
     match cache.entry(token.to_string()) {

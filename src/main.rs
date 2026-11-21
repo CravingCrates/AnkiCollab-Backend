@@ -979,7 +979,7 @@ pub async fn post_data(
     let bulk_info = database::BulkOperationInfo {
         deck_hash: deck_status.clone(),
         note_guids: extract_all_note_guids(&anki_deck),
-        created_at: chrono::Utc::now(),
+        created_at: time::OffsetDateTime::now_utc(),
         note_insertion_done: false,
     };
     // Insert into cache
@@ -2187,8 +2187,8 @@ async fn main() {
         loop {
             interval.tick().await;
 
-            let now = chrono::Utc::now();
-            let expiry_threshold = now - chrono::Duration::hours(1); // Remove operations older than 1 hour
+            let now = time::OffsetDateTime::now_utc();
+            let expiry_threshold = now - time::SignedDuration::hours(1); // Remove operations older than 1 hour
 
             let mut cache = bulk_cache_cleanup_state.bulk_operations.write().await;
             let mut to_remove = Vec::new();
@@ -2503,41 +2503,44 @@ async fn shutdown_signal() {
 
 #[must_use]
 pub(crate) fn duration_until_next_utc_hm(
-    now: chrono::DateTime<chrono::Utc>,
-    hour: u32,
-    minute: u32,
+    now: time::OffsetDateTime,
+    hour: u8,
+    minute: u8,
 ) -> std::time::Duration {
-    let today_target = now
-        .date_naive()
-        .and_hms_opt(hour, minute, 0)
-        .expect("valid UTC hour and minute")
-        .and_utc();
-    let next_target = if today_target > now {
+    let now_utc = now.to_offset(time::UtcOffset::UTC);
+    let target_time = time::Time::from_hms(hour, minute, 0).expect("valid UTC hour and minute");
+    let today_target = now_utc.replace_time(target_time);
+    let next_target = if today_target > now_utc {
         today_target
     } else {
-        today_target + chrono::Duration::days(1)
+        today_target + time::SignedDuration::days(1)
     };
-    (next_target - now)
-        .to_std()
+    (next_target - now_utc)
+        .try_into()
         .expect("next_target is strictly after now")
 }
 
 #[must_use]
-pub(crate) fn next_utc_time_instant(hour: u32, minute: u32) -> tokio::time::Instant {
-    tokio::time::Instant::now() + duration_until_next_utc_hm(chrono::Utc::now(), hour, minute)
+pub(crate) fn next_utc_time_instant(hour: u8, minute: u8) -> tokio::time::Instant {
+    tokio::time::Instant::now()
+        + duration_until_next_utc_hm(time::OffsetDateTime::now_utc(), hour, minute)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use time::{Date, Month, UtcOffset};
 
     #[test]
     fn test_duration_until_next_utc_hm_before_target() {
         // Current time: 01:15:00 UTC, target: 03:00 UTC -> 1 hour 45 minutes (6300 seconds)
-        let now = Utc.with_ymd_and_hms(2026, 5, 10, 1, 15, 0).unwrap();
+        let now = Date::from_calendar_date(2026, Month::May, 10)
+            .unwrap()
+            .with_hms(1, 15, 0)
+            .unwrap()
+            .assume_utc();
         let duration = duration_until_next_utc_hm(now, 3, 0);
         assert_eq!(duration, Duration::from_mins(105));
     }
@@ -2545,7 +2548,11 @@ mod tests {
     #[test]
     fn test_duration_until_next_utc_hm_exact_match_returns_24h() {
         // Current time: exactly 03:00:00 UTC, target: 03:00 UTC -> exactly 24 hours
-        let now = Utc.with_ymd_and_hms(2026, 5, 10, 3, 0, 0).unwrap();
+        let now = Date::from_calendar_date(2026, Month::May, 10)
+            .unwrap()
+            .with_hms(3, 0, 0)
+            .unwrap()
+            .assume_utc();
         let duration = duration_until_next_utc_hm(now, 3, 0);
         assert_eq!(duration, Duration::from_hours(24));
     }
@@ -2553,17 +2560,53 @@ mod tests {
     #[test]
     fn test_duration_until_next_utc_hm_after_target_with_seconds_offset() {
         // Current time: 03:00:15 UTC, target: 03:00 UTC -> 24 hours minus 15 seconds
-        let now = Utc.with_ymd_and_hms(2026, 5, 10, 3, 0, 15).unwrap();
+        let now = Date::from_calendar_date(2026, Month::May, 10)
+            .unwrap()
+            .with_hms(3, 0, 15)
+            .unwrap()
+            .assume_utc();
         let duration = duration_until_next_utc_hm(now, 3, 0);
         assert_eq!(duration, Duration::from_secs(24 * 3600 - 15));
 
         // Current time: 15:30:45 UTC, target: 03:30 UTC -> next day at 03:30:00 UTC
         // 15:30:45 to 03:30:00 next day: 11h 59m 15s = (11 * 3600) + (59 * 60) + 15 = 43155s
-        let now_after = Utc.with_ymd_and_hms(2026, 5, 10, 15, 30, 45).unwrap();
+        let now_after = Date::from_calendar_date(2026, Month::May, 10)
+            .unwrap()
+            .with_hms(15, 30, 45)
+            .unwrap()
+            .assume_utc();
         let duration_after = duration_until_next_utc_hm(now_after, 3, 30);
         assert_eq!(
             duration_after,
             Duration::from_secs(11 * 3600 + 59 * 60 + 15)
+        );
+    }
+
+    #[test]
+    fn test_duration_until_next_utc_hm_normalizes_non_utc_offset() {
+        // 03:15:00+02:00 equals 01:15:00 UTC -> target 03:00 UTC is 105 minutes away
+        let offset = UtcOffset::from_hms(2, 0, 0).unwrap();
+        let now = Date::from_calendar_date(2026, Month::May, 10)
+            .unwrap()
+            .with_hms(3, 15, 0)
+            .unwrap()
+            .assume_offset(offset);
+        let duration = duration_until_next_utc_hm(now, 3, 0);
+        assert_eq!(duration, Duration::from_mins(105));
+    }
+
+    #[test]
+    fn test_duration_until_next_utc_hm_accounts_for_subseconds() {
+        // 03:00:00.500 UTC is past 03:00:00 UTC, so next target is 24h - 500ms away
+        let now = Date::from_calendar_date(2026, Month::May, 10)
+            .unwrap()
+            .with_hms_milli(3, 0, 0, 500)
+            .unwrap()
+            .assume_utc();
+        let duration = duration_until_next_utc_hm(now, 3, 0);
+        assert_eq!(
+            duration,
+            Duration::from_hours(24) - Duration::from_millis(500)
         );
     }
 

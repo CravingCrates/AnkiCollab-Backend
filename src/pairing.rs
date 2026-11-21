@@ -13,10 +13,10 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use chrono::{Duration, Utc};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration};
 
 use crate::auth;
 use crate::database::AppState;
@@ -170,7 +170,7 @@ async fn begin_pairing(
     let device_id = auth::normalise_device_id(raw_device_id);
     let poll_token = auth::generate_secure_token(POLL_TOKEN_LENGTH);
     let poll_token_hash = auth::hash_token(&poll_token);
-    let expires_at = Utc::now() + Duration::minutes(PAIRING_TTL_MINUTES);
+    let expires_at = OffsetDateTime::now_utc() + SignedDuration::minutes(PAIRING_TTL_MINUTES);
 
     for _ in 0..CODE_ATTEMPTS {
         let code = generate_code();
@@ -337,7 +337,7 @@ mod tests {
             auth: Some(auth::AuthResponse {
                 token: "access".to_string(),
                 refresh_token: "refresh".to_string(),
-                expires_at: Utc::now(),
+                expires_at: OffsetDateTime::now_utc(),
                 user_id: 7,
             }),
         })

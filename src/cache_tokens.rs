@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{Duration as ChronoDuration, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use time::{OffsetDateTime, SignedDuration};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -101,16 +101,15 @@ impl CacheTokenService {
     }
 
     fn expiry_from_duration(duration: Duration) -> Result<i64, CacheTokenError> {
-        let chrono_duration =
-            ChronoDuration::from_std(duration).map_err(|_| CacheTokenError::InvalidTtl)?;
-        Ok(Utc::now()
-            .checked_add_signed(chrono_duration)
+        let ttl = SignedDuration::try_from(duration).map_err(|_| CacheTokenError::InvalidTtl)?;
+        Ok(OffsetDateTime::now_utc()
+            .checked_add(ttl)
             .ok_or(CacheTokenError::InvalidTtl)?
-            .timestamp())
+            .unix_timestamp())
     }
 
     fn ensure_not_expired(exp: i64) -> Result<(), CacheTokenError> {
-        if Utc::now().timestamp() > exp {
+        if OffsetDateTime::now_utc().unix_timestamp() > exp {
             return Err(CacheTokenError::Expired);
         }
         Ok(())
@@ -167,4 +166,63 @@ pub struct CacheTokenClaims {
 struct TokenEnvelope {
     version: u8,
     claims: CacheTokenClaims,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_service(ttl: Duration) -> CacheTokenService {
+        CacheTokenService::new(vec![0xAB; 32], ttl).expect("valid test secret")
+    }
+
+    #[test]
+    fn token_round_trip_succeeds() {
+        let service = test_service(Duration::from_secs(60));
+        let token = service
+            .generate_token(CacheTokenParams {
+                deck_hash: "deck_hash_value".to_string(),
+                s3_key: "decks/deck_hash_value/cache.zip".to_string(),
+                content_type: Some("application/zip".to_string()),
+            })
+            .expect("token generation should succeed");
+
+        let claims = service
+            .verify_token(&token)
+            .expect("fresh token should verify");
+        assert_eq!(claims.deck_hash, "deck_hash_value");
+        assert_eq!(claims.s3_key, "decks/deck_hash_value/cache.zip");
+        assert_eq!(claims.content_type.as_deref(), Some("application/zip"));
+        assert!(claims.exp >= OffsetDateTime::now_utc().unix_timestamp());
+    }
+
+    #[test]
+    fn expired_token_is_rejected() {
+        let service = test_service(Duration::from_secs(60));
+        let token = service
+            .encode(CacheTokenClaims {
+                deck_hash: "deck_hash_value".to_string(),
+                s3_key: "decks/deck_hash_value/cache.zip".to_string(),
+                content_type: None,
+                exp: OffsetDateTime::now_utc().unix_timestamp() - 10,
+            })
+            .expect("encoding expired token should succeed");
+
+        let err = service
+            .verify_token(&token)
+            .expect_err("expired token must fail verification");
+        assert!(matches!(err, CacheTokenError::Expired));
+    }
+
+    #[test]
+    fn overflowing_ttl_returns_invalid_ttl() {
+        assert!(matches!(
+            CacheTokenService::expiry_from_duration(Duration::MAX),
+            Err(CacheTokenError::InvalidTtl)
+        ));
+        assert!(matches!(
+            CacheTokenService::expiry_from_duration(Duration::from_secs(i64::MAX.cast_unsigned())),
+            Err(CacheTokenError::InvalidTtl)
+        ));
+    }
 }

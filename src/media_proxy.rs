@@ -22,9 +22,9 @@ use axum_client_ip::ClientIp;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use bytes::Bytes;
-use chrono::Utc;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::database::AppState;
@@ -55,7 +55,7 @@ pub fn start_token_cleanup_task(state: Arc<AppState>) {
             interval.tick().await;
 
             let mut cache = state.media_token_replay_cache.lock().await;
-            let now = Utc::now().timestamp();
+            let now = OffsetDateTime::now_utc().unix_timestamp();
             cache.retain(|_, (expiry, _)| *expiry >= now);
         }
     });
@@ -439,7 +439,7 @@ async fn register_token_use(
     max_uses: u8,
 ) -> Result<(), (StatusCode, String)> {
     let mut cache = state.media_token_replay_cache.lock().await;
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     // Clean up expired tokens
     cache.retain(|_, (expiry, _)| *expiry >= now);

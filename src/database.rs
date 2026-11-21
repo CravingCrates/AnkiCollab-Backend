@@ -1,7 +1,7 @@
-use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::env;
 use std::sync::Arc;
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
@@ -21,7 +21,7 @@ use aws_sdk_s3::Client as S3Client;
 pub struct BulkOperationInfo {
     pub deck_hash: String,
     pub note_guids: Vec<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
     pub note_insertion_done: bool,
 }
 

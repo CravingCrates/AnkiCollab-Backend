@@ -4,6 +4,8 @@ use crate::{database, structs};
 
 use serde::Serialize;
 use std::sync::Arc;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 /// Reviewed suggestions needed before a rate is shown: one or two decisions are noise.
 pub const MIN_REVIEWED_FOR_RATE: i64 = 5;
@@ -115,7 +117,7 @@ pub async fn get_my_impact(
 ) -> Result<structs::MyImpactStats, Box<dyn std::error::Error + Send + Sync>> {
     use std::collections::HashMap;
 
-    let now = chrono::Utc::now();
+    let now = OffsetDateTime::now_utc();
     let client = db_state.db_pool.get().await?;
 
     let sub_rows = client
@@ -321,7 +323,7 @@ pub async fn get_my_impact(
 
     for row in &sub_rows {
         let deck_id: i64 = row.get(0);
-        let created_at: Option<chrono::DateTime<chrono::Utc>> = row.get(1);
+        let created_at: Option<OffsetDateTime> = row.get(1);
         let full_path: Option<String> = row.get(2);
         let plain_name: Option<String> = row.get(3);
         let human_hash: String = row.get(4);
@@ -339,7 +341,7 @@ pub async fn get_my_impact(
         decks.push(structs::ImpactDeck {
             deck_hash: human_hash,
             deck_name: deck_display_name(full_path.as_deref(), plain_name.as_deref()),
-            subscribed_at: created_at.map(|dt| dt.to_rfc3339()),
+            subscribed_at: created_at.map(|dt| dt.format(&Rfc3339)).transpose()?,
             subscribed_days: created_at.map(|dt| days_since(dt, now)),
             community: structs::ImpactDeckCommunity {
                 subscribers,
@@ -380,7 +382,7 @@ pub async fn get_my_impact(
     let tracking_since = tracking_since_by_deck.values().min().cloned();
 
     Ok(structs::MyImpactStats {
-        generated_at: now.to_rfc3339(),
+        generated_at: now.format(&Rfc3339)?,
         tracking_since,
         totals: structs::ImpactTotals {
             submitted: totals.submitted,
@@ -449,8 +451,8 @@ pub fn deck_display_name(full_path: Option<&str>, name: Option<&str>) -> String 
 }
 
 #[must_use]
-pub fn days_since(then: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> i64 {
-    (now - then).num_days().max(0)
+pub fn days_since(then: OffsetDateTime, now: OffsetDateTime) -> i64 {
+    (now - then).whole_days().max(0)
 }
 
 const SNAPSHOT_SQL: &str = "
@@ -729,42 +731,51 @@ mod tests {
         assert_eq!(deck_display_name(Some("   "), Some("")), "[Unnamed Deck]");
     }
 
+    fn utc(
+        year: i32,
+        month: time::Month,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+    ) -> OffsetDateTime {
+        time::Date::from_calendar_date(year, month, day)
+            .unwrap()
+            .with_hms(hour, minute, second)
+            .unwrap()
+            .assume_utc()
+    }
+
     #[test]
     fn days_since_counts_whole_days() {
-        let then = chrono::DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let then = utc(2026, time::Month::October, 1, 0, 0, 0);
+        let now = utc(2026, time::Month::October, 8, 0, 0, 0);
         assert_eq!(days_since(then, now), 7);
     }
 
     #[test]
     fn days_since_is_zero_for_the_same_moment() {
-        let now = chrono::Utc::now();
+        let now = OffsetDateTime::now_utc();
         assert_eq!(days_since(now, now), 0);
     }
 
     #[test]
     fn days_since_truncates_partial_days() {
-        let then = chrono::DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-07T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let then = utc(2026, time::Month::October, 1, 0, 0, 0);
+        let now = utc(2026, time::Month::October, 7, 12, 0, 0);
         assert_eq!(days_since(then, now), 6);
     }
 
     #[test]
     fn days_since_never_goes_negative() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let future = chrono::DateTime::parse_from_rfc3339("2026-10-11T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = utc(2026, time::Month::October, 8, 0, 0, 0);
+        let future = utc(2026, time::Month::October, 11, 0, 0, 0);
         assert_eq!(days_since(future, now), 0);
+    }
+
+    #[test]
+    fn rfc3339_format_matches_expected_utc_representation() {
+        let dt = utc(2026, time::Month::October, 8, 21, 15, 0);
+        assert_eq!(dt.format(&Rfc3339).unwrap(), "2026-10-08T21:15:00Z");
     }
 }

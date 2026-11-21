@@ -7,12 +7,12 @@
 )]
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Datelike, Utc};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 // Add tower-governor and governor imports
@@ -41,7 +41,7 @@ const MAX_MONTHLY_OPERATIONS: u64 = 100_000_000; // 100 million operations per m
 struct IpUsageCounter {
     downloads: u32,
     uploads: u32,
-    reset_at: DateTime<Utc>,
+    reset_at: OffsetDateTime,
 }
 
 /// Tracking user resource usage
@@ -50,7 +50,7 @@ pub struct UserQuota {
     storage_used: Arc<AtomicU64>,
     upload_count: Arc<AtomicU32>,
     download_count: Arc<AtomicU32>,
-    last_reset: Arc<Mutex<DateTime<Utc>>>,
+    last_reset: Arc<Mutex<OffsetDateTime>>,
 }
 
 /// Storage capacity monitoring
@@ -70,7 +70,7 @@ pub struct RateLimiter {
     storage_monitor: Arc<StorageMonitor>,
     ip_usage_counters: Arc<Mutex<HashMap<IpAddr, IpUsageCounter>>>,
     operation_count: Arc<AtomicU64>,
-    operation_reset_time: Arc<Mutex<DateTime<Utc>>>,
+    operation_reset_time: Arc<Mutex<OffsetDateTime>>,
     user_quotas: Arc<Mutex<HashMap<i32, UserQuota>>>,
     db_conn: DbConn,
 }
@@ -197,7 +197,7 @@ impl RateLimiter {
             storage_monitor,
             ip_usage_counters: Arc::new(Mutex::new(HashMap::new())),
             operation_count: Arc::new(AtomicU64::new(0)),
-            operation_reset_time: Arc::new(Mutex::new(Utc::now())),
+            operation_reset_time: Arc::new(Mutex::new(OffsetDateTime::now_utc())),
             user_quotas: Arc::new(Mutex::new(HashMap::new())),
             db_conn: db,
         };
@@ -219,7 +219,7 @@ impl RateLimiter {
         db_client: &mut SharedConn,
     ) -> Result<(), tokio_postgres::Error> {
         let mut quotas = self.user_quotas.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         let mut stale_user_ids = Vec::new();
 
@@ -302,7 +302,7 @@ impl RateLimiter {
             let storage_used: i64 = row.get(1);
             let upload_count: i32 = row.get(2);
             let download_count: i32 = row.get(3);
-            let last_reset: DateTime<Utc> = row.get(4);
+            let last_reset: OffsetDateTime = row.get(4);
 
             quotas.insert(
                 user_id,
@@ -329,11 +329,11 @@ impl RateLimiter {
                 interval.tick().await;
 
                 // Clean up expired IP usage counters
-                let now = Utc::now();
+                let now = OffsetDateTime::now_utc();
                 let mut counters = ip_usage_counters.lock().await;
                 counters.retain(|_, counter| {
                     // Keep only if reset_at is today or in the future
-                    now.date_naive() <= counter.reset_at.date_naive()
+                    now.date() <= counter.reset_at.date()
                 });
 
                 // Check if we need to reset monthly operation counter
@@ -425,7 +425,7 @@ impl RateLimiter {
 
         // Then check IP-specific daily limits
         let mut counters = self.ip_usage_counters.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         // Get or create counter for this IP
         let counter = counters.entry(ip).or_insert_with(|| IpUsageCounter {
@@ -435,7 +435,7 @@ impl RateLimiter {
         });
 
         // Check if we need to reset the counter (new day)
-        if now.date_naive() > counter.reset_at.date_naive() {
+        if now.date() > counter.reset_at.date() {
             counter.downloads = 0;
             counter.uploads = 0;
             counter.reset_at = now;
@@ -465,7 +465,7 @@ impl RateLimiter {
 
         // Then check IP-specific daily limits
         let mut counters = self.ip_usage_counters.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         // Get or create counter for this IP
         let counter = counters.entry(ip).or_insert_with(|| IpUsageCounter {
@@ -475,7 +475,7 @@ impl RateLimiter {
         });
 
         // Check if we need to reset the counter (new day)
-        if now.date_naive() > counter.reset_at.date_naive() {
+        if now.date() > counter.reset_at.date() {
             counter.downloads = 0;
             counter.uploads = 0;
             counter.reset_at = now;
@@ -518,7 +518,7 @@ impl RateLimiter {
         }
 
         let mut quotas = self.user_quotas.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         // Get or create user quota
         let quota = quotas.entry(user_id).or_insert_with(|| UserQuota {
@@ -530,7 +530,7 @@ impl RateLimiter {
 
         // Reset counters if it's a new day
         let mut last_reset = quota.last_reset.lock().await;
-        if now.date_naive() > last_reset.date_naive() {
+        if now.date() > last_reset.date() {
             quota.upload_count.store(0, Ordering::Relaxed);
             quota.download_count.store(0, Ordering::Relaxed);
             *last_reset = now;
@@ -571,7 +571,7 @@ impl RateLimiter {
         }
 
         let mut quotas = self.user_quotas.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         // Get or create user quota
         let quota = quotas.entry(user_id).or_insert_with(|| UserQuota {
@@ -583,7 +583,7 @@ impl RateLimiter {
 
         // Reset counters if it's a new day
         let mut last_reset = quota.last_reset.lock().await;
-        if now.date_naive() > last_reset.date_naive() {
+        if now.date() > last_reset.date() {
             quota.upload_count.store(0, Ordering::Relaxed);
             quota.download_count.store(0, Ordering::Relaxed);
             *last_reset = now;
