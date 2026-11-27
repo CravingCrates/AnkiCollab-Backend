@@ -46,6 +46,7 @@ pub mod structs;
 pub mod subscription;
 pub mod suggestion;
 pub mod user_ip_key_extractor;
+pub mod webhook;
 
 use std::{collections::HashMap, env, io::Read, sync::Arc, time::Duration};
 
@@ -466,7 +467,28 @@ pub async fn process_card(
         )
         .await
         {
-            Ok(_res) => send((StatusCode::OK, "Success".to_string())),
+            Ok(_res) => {
+                send((StatusCode::OK, "Success".to_string()));
+                if let Some(target_deck_id) = deck_id {
+                    let wh_state = Arc::clone(&state_cloned);
+                    let wh_commit_text = info.commit_text;
+                    let wh_deck_path = deck_path;
+                    state_cloned.tasks.spawn(async move {
+                        webhook::enqueue_suggestion_submitted(
+                            &wh_state,
+                            target_deck_id,
+                            commit_id,
+                            info.rationale,
+                            &wh_commit_text,
+                            &wh_deck_path,
+                            committing_user,
+                            false,
+                            force_overwrite,
+                        )
+                        .await;
+                    });
+                }
+            }
             Err(err) => {
                 // Note processing failures are ALWAYS bugs - they shouldn't happen
                 // The only "expected" errors are user-input validation which should be caught earlier
@@ -1095,7 +1117,7 @@ pub async fn request_removal(
     match note_removal::new(
         &db_state,
         info.note_guids,
-        info.commit_text,
+        info.commit_text.clone(),
         info.remote_deck.clone(),
         ip,
         force_overwrite,
@@ -1103,7 +1125,25 @@ pub async fn request_removal(
     )
     .await
     {
-        Ok(_res) => (StatusCode::OK, "Success".to_string()),
+        Ok((commit_id, deck_id, deck_path)) => {
+            let wh_state = Arc::clone(&db_state);
+            let wh_commit_text = info.commit_text;
+            db_state.tasks.spawn(async move {
+                webhook::enqueue_suggestion_submitted(
+                    &wh_state,
+                    deck_id,
+                    commit_id,
+                    11,
+                    &wh_commit_text,
+                    &deck_path,
+                    committing_user,
+                    true,
+                    false,
+                )
+                .await;
+            });
+            (StatusCode::OK, "Success".to_string())
+        }
         Err(err) => {
             // This is a real bug - note removal should work if inputs are valid
             error::AppError::bug("request_removal", format!("Note removal failed: {err}"))
@@ -1296,8 +1336,16 @@ pub async fn add_subscription(
     };
 
     let deck_hash = request.deck_hash;
-    match subscription::add(&db_state, deck_hash, user_hash).await {
-        Ok(res) => (StatusCode::OK, format!("{res:?}")),
+    match subscription::add(&db_state, deck_hash.clone(), user_hash).await {
+        Ok(inserted) => {
+            if inserted {
+                let wh_state = Arc::clone(&db_state);
+                db_state.tasks.spawn(async move {
+                    webhook::check_and_enqueue_subscriber_milestone(&wh_state, &deck_hash).await;
+                });
+            }
+            (StatusCode::OK, "()".to_string())
+        }
         Err(error) => {
             // Subscription failures are usually duplicate entries or invalid deck - expected
             error::log_expected(
@@ -1414,10 +1462,19 @@ pub async fn submit_changelog(
     )
     .await
     {
-        Ok(_res) => (
-            StatusCode::OK,
-            "Changelog published successfully!".to_string(),
-        ),
+        Ok(_res) => {
+            let wh_state = Arc::clone(&db_state);
+            let wh_deck_hash = changelog_data.deck_hash;
+            let wh_msg = changelog_data.changelog;
+            let uid = auth_user.user_id;
+            db_state.tasks.spawn(async move {
+                webhook::enqueue_changelog_published(&wh_state, &wh_deck_hash, uid, &wh_msg).await;
+            });
+            (
+                StatusCode::OK,
+                "Changelog published successfully!".to_string(),
+            )
+        }
         Err(err) => {
             // This is a real bug if it fails - the user is authorized
             error::AppError::bug(

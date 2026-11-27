@@ -252,17 +252,69 @@ const DELETE_STATS_SQL: &str = "
 
 const DELETE_CALCULATED_SQL: &str = "DELETE FROM calculated_stats WHERE note_id = ANY($1)";
 
-const RECALCULATE_NOTES_SQL: &str = "
-    INSERT INTO calculated_stats (note_id, sample_size, retention, lapses, reps)
-    SELECT ns.note_id,
-           COUNT(DISTINCT ns.user_hash),
-           ROUND(AVG(ns.retention), 1),
-           ROUND(AVG(ns.lapses), 1),
-           ROUND(AVG(ns.reps), 1)
-    FROM note_stats ns
-    WHERE ns.note_id = ANY($1)
-    GROUP BY ns.note_id
-";
+fn recalculate_notes_sql(include_stddev: bool) -> String {
+    let (extra_col, extra_expr) = if include_stddev {
+        (
+            ", retention_stddev",
+            ",
+           CASE
+               WHEN COUNT(DISTINCT ns.user_hash) >= 5
+               THEN CAST(ROUND(STDDEV_POP(ns.retention)::numeric, 1) AS REAL)
+               ELSE NULL
+           END",
+        )
+    } else {
+        ("", "")
+    };
+    format!(
+        "INSERT INTO calculated_stats (note_id, sample_size, retention, lapses, reps{extra_col})
+         SELECT ns.note_id,
+                COUNT(DISTINCT ns.user_hash),
+                ROUND(AVG(ns.retention), 1),
+                ROUND(AVG(ns.lapses), 1),
+                ROUND(AVG(ns.reps), 1){extra_expr}
+         FROM note_stats ns
+         WHERE ns.note_id = ANY($1)
+         GROUP BY ns.note_id"
+    )
+}
+
+async fn recalculate_notes(
+    tx: &mut tokio_postgres::Transaction<'_>,
+    deleted_note_ids: &[i64],
+) -> Result<(), AppError> {
+    let sp = tx
+        .savepoint("recalc_notes")
+        .await
+        .map_err(|err| AppError::db_query("erasure_worker", err))?;
+
+    let query = recalculate_notes_sql(true);
+    match sp.execute(&query, &[&deleted_note_ids]).await {
+        Ok(_) => sp
+            .commit()
+            .await
+            .map_err(|err| AppError::db_query("erasure_worker", err)),
+        Err(err)
+            if err
+                .code()
+                .is_some_and(|code| *code == tokio_postgres::error::SqlState::UNDEFINED_COLUMN) =>
+        {
+            sp.rollback()
+                .await
+                .map_err(|rb_err| AppError::db_query("erasure_worker", rb_err))?;
+            tracing::warn!(
+                error = %err,
+                "calculated_stats.retention_stddev missing; falling back to legacy 5-column recalculation"
+            );
+            let legacy_query = recalculate_notes_sql(false);
+            tx.execute(&legacy_query, &[&deleted_note_ids])
+                .await
+                .map_err(|legacy_err| AppError::db_query("erasure_worker", legacy_err))?;
+            Ok(())
+        }
+        Err(err) => Err(AppError::db_query("erasure_worker", err)),
+    }
+}
 
 const AFFECTED_DECKS_SQL: &str = "
     WITH RECURSIVE affected AS (
@@ -377,7 +429,7 @@ async fn execute(db_state: &Arc<AppState>, job: &ErasureJob) -> Result<usize, Ap
         return Ok(0);
     }
 
-    let tx = client
+    let mut tx = client
         .transaction()
         .await
         .map_err(|err| AppError::db_query("erasure_worker", err))?;
@@ -394,9 +446,7 @@ async fn execute(db_state: &Arc<AppState>, job: &ErasureJob) -> Result<usize, Ap
         tx.execute(DELETE_CALCULATED_SQL, &[&deleted_note_ids])
             .await
             .map_err(|err| AppError::db_query("erasure_worker", err))?;
-        tx.execute(RECALCULATE_NOTES_SQL, &[&deleted_note_ids])
-            .await
-            .map_err(|err| AppError::db_query("erasure_worker", err))?;
+        recalculate_notes(&mut tx, &deleted_note_ids).await?;
         refresh_deck_aggregates(&tx, &deleted_note_ids).await?;
     }
 
@@ -523,4 +573,22 @@ pub fn start_worker(state: Arc<AppState>) {
             report_queue_health(&state).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recalculate_notes_sql_supports_pre_and_post_migration_schemas() {
+        let with_col = recalculate_notes_sql(true);
+        assert!(with_col.contains("retention_stddev"));
+        assert!(with_col.contains("STDDEV_POP(ns.retention)"));
+
+        let legacy = recalculate_notes_sql(false);
+        assert!(!legacy.contains("retention_stddev"));
+        assert!(legacy.contains(
+            "INSERT INTO calculated_stats (note_id, sample_size, retention, lapses, reps)"
+        ));
+    }
 }

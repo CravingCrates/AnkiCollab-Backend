@@ -6,7 +6,7 @@ pub async fn add(
     db_state: &Arc<database::AppState>,
     deck_hash: String,
     user_hash: String,
-) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> std::result::Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let client = match db_state.db_pool.get().await {
         Ok(pool) => pool,
         Err(err) => {
@@ -26,21 +26,23 @@ pub async fn add(
     }
     let deck_id: i64 = deck_id[0].get(0);
     let result = client
-        .query(
+        .execute(
             // `created_at` has no DEFAULT: that would stamp every pre-existing subscriber with the
             // migration date and fake a spike. NULL means "before tracking started".
             "INSERT INTO subscriptions (deck_id, user_hash, created_at) VALUES ($1, $2, now()) ON CONFLICT DO NOTHING",
             &[&deck_id, &user_hash],
         )
         .await;
-    if let Err(err) = result {
-        sentry::capture_message(
-            &format!("subscription::add: Failed to insert: {err}"),
-            sentry::Level::Error,
-        );
-        return Err("Cannot add the sub".into());
+    match result {
+        Ok(inserted) => Ok(inserted > 0),
+        Err(err) => {
+            sentry::capture_message(
+                &format!("subscription::add: Failed to insert: {err}"),
+                sentry::Level::Error,
+            );
+            Err("Cannot add the sub".into())
+        }
     }
-    Ok(())
 }
 
 pub async fn remove(

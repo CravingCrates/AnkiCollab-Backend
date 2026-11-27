@@ -11,7 +11,7 @@ pub async fn new(
     ip: String,
     _force_overwrite: bool,
     user_id: Option<i32>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(i32, i64, String), Box<dyn std::error::Error + Send + Sync>> {
     let strg = cleanser::clean(&commit_text);
     let commit_id = suggestion::create_new_commit(db_state, 11, &strg, &ip, user_id).await?; // 11 = Card Deletion
 
@@ -24,7 +24,10 @@ pub async fn new(
     };
 
     let deck_id_q = client
-        .query("SELECT id FROM decks WHERE human_hash = $1", &[&deck_hash])
+        .query(
+            "SELECT id, COALESCE(full_path, name, '') FROM decks WHERE human_hash = $1 AND deleted_at IS NULL",
+            &[&deck_hash],
+        )
         .await?;
 
     if deck_id_q.is_empty() {
@@ -33,6 +36,7 @@ pub async fn new(
     }
 
     let deck_id: i64 = deck_id_q[0].get(0);
+    let deck_path: String = deck_id_q[0].get(1);
 
     client
         .query(
@@ -97,5 +101,5 @@ pub async fn new(
     tx.commit().await?;
 
     // TODO Add force_overwrite logic by making the request to the website microservice with token
-    Ok(())
+    Ok((commit_id, deck_id, deck_path))
 }
