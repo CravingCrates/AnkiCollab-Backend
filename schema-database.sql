@@ -2,10 +2,10 @@
 -- PostgreSQL database dump
 --
 
-\restrict mN9LMJYie2h1lV9nb2Q7OEhpUx6V7FdUk2jEqk7tx2268QA7LWBXLjMyWVKIdxK
+\restrict PQAYRWrYJRCRRHxwpWNOigRRUlrhoZRtbSKi6WXi0XKFjewH9OlwhnAzU23aRJO
 
--- Dumped from database version 18.6 (Ubuntu 18.6-1.pgdg24.04+2)
--- Dumped by pg_dump version 18.6 (Ubuntu 18.6-1.pgdg24.04+2)
+-- Dumped from database version 18.7 (Ubuntu 18.7-1.pgdg24.04+5)
+-- Dumped by pg_dump version 18.7 (Ubuntu 18.7-1.pgdg24.04+5)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -223,7 +223,8 @@ CREATE TABLE anki.calculated_stats (
     sample_size integer,
     retention real,
     lapses real,
-    reps real
+    reps real,
+    retention_stddev real
 );
 
 
@@ -342,6 +343,21 @@ ALTER SEQUENCE anki.commits_commit_id_seq OWNED BY anki.commits.commit_id;
 
 
 --
+-- Name: deck_retention_daily; Type: TABLE; Schema: anki; Owner: postgres
+--
+
+CREATE TABLE anki.deck_retention_daily (
+    deck_id bigint NOT NULL,
+    captured_on date NOT NULL,
+    avg_retention real NOT NULL,
+    avg_lapses real NOT NULL,
+    tracked_notes integer NOT NULL
+);
+
+
+ALTER TABLE anki.deck_retention_daily OWNER TO postgres;
+
+--
 -- Name: decks; Type: TABLE; Schema: anki; Owner: postgres
 --
 
@@ -362,7 +378,8 @@ CREATE TABLE anki.decks (
     notes_with_stats_count integer DEFAULT 0,
     restrict_notetypes boolean DEFAULT true,
     restrict_subdecks boolean DEFAULT false,
-    deleted_at timestamp with time zone
+    deleted_at timestamp with time zone,
+    stats_learner_count integer
 );
 ALTER TABLE ONLY anki.decks ALTER COLUMN owner SET STATISTICS 500;
 
@@ -481,6 +498,64 @@ ALTER SEQUENCE anki.deck_subscriptions_subscription_id_seq OWNER TO postgres;
 --
 
 ALTER SEQUENCE anki.deck_subscriptions_subscription_id_seq OWNED BY anki.deck_subscriptions.subscription_id;
+
+
+--
+-- Name: deck_webhooks; Type: TABLE; Schema: anki; Owner: postgres
+--
+
+CREATE TABLE anki.deck_webhooks (
+    id bigint NOT NULL,
+    deck_id bigint NOT NULL,
+    label text DEFAULT ''::text NOT NULL,
+    webhook_url_ciphertext bytea NOT NULL,
+    webhook_url_nonce bytea NOT NULL,
+    url_preview text NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    on_suggestion_submitted boolean DEFAULT true NOT NULL,
+    on_suggestion_approved boolean DEFAULT false NOT NULL,
+    on_suggestion_denied boolean DEFAULT false NOT NULL,
+    on_direct_push boolean DEFAULT false NOT NULL,
+    on_changelog_published boolean DEFAULT false NOT NULL,
+    on_maintainer_changed boolean DEFAULT false NOT NULL,
+    on_subscriber_milestone boolean DEFAULT false NOT NULL,
+    digest_frequency text DEFAULT 'none'::text NOT NULL,
+    digest_hour_utc smallint DEFAULT 9 NOT NULL,
+    digest_day_of_week smallint DEFAULT 1 NOT NULL,
+    skip_empty_digest boolean DEFAULT true NOT NULL,
+    last_digest_sent_at timestamp with time zone,
+    last_milestone_notified integer DEFAULT 0 NOT NULL,
+    consecutive_failures integer DEFAULT 0 NOT NULL,
+    last_error text,
+    last_delivered_at timestamp with time zone,
+    disabled_reason text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT deck_webhooks_consecutive_failures_check CHECK ((consecutive_failures >= 0)),
+    CONSTRAINT deck_webhooks_digest_day_of_week_check CHECK (((digest_day_of_week >= 1) AND (digest_day_of_week <= 7))),
+    CONSTRAINT deck_webhooks_digest_frequency_check CHECK ((digest_frequency = ANY (ARRAY['none'::text, 'daily'::text, 'weekly'::text]))),
+    CONSTRAINT deck_webhooks_digest_hour_utc_check CHECK (((digest_hour_utc >= 0) AND (digest_hour_utc <= 23))),
+    CONSTRAINT deck_webhooks_label_check CHECK ((char_length(label) <= 64)),
+    CONSTRAINT deck_webhooks_url_preview_check CHECK ((char_length(url_preview) <= 200)),
+    CONSTRAINT deck_webhooks_webhook_url_ciphertext_check CHECK (((octet_length(webhook_url_ciphertext) >= 28) AND (octet_length(webhook_url_ciphertext) <= 1024))),
+    CONSTRAINT deck_webhooks_webhook_url_nonce_check CHECK ((octet_length(webhook_url_nonce) = 12))
+);
+
+
+ALTER TABLE anki.deck_webhooks OWNER TO postgres;
+
+--
+-- Name: deck_webhooks_id_seq; Type: SEQUENCE; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE anki.deck_webhooks ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME anki.deck_webhooks_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
 
 
 --
@@ -1271,6 +1346,44 @@ CREATE TABLE anki.user_quotas (
 ALTER TABLE anki.user_quotas OWNER TO postgres;
 
 --
+-- Name: webhook_deliveries; Type: TABLE; Schema: anki; Owner: postgres
+--
+
+CREATE TABLE anki.webhook_deliveries (
+    id bigint NOT NULL,
+    webhook_id bigint NOT NULL,
+    event_type text NOT NULL,
+    payload jsonb NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    claimed_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    last_error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT webhook_deliveries_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT webhook_deliveries_event_type_check CHECK (((char_length(event_type) >= 1) AND (char_length(event_type) <= 64))),
+    CONSTRAINT webhook_deliveries_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'running'::text, 'done'::text, 'failed'::text])))
+);
+
+
+ALTER TABLE anki.webhook_deliveries OWNER TO postgres;
+
+--
+-- Name: webhook_deliveries_id_seq; Type: SEQUENCE; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE anki.webhook_deliveries ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME anki.webhook_deliveries_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: device_pair_sessions; Type: TABLE; Schema: public; Owner: postgres
 --
 
@@ -1576,6 +1689,14 @@ ALTER TABLE ONLY anki.commits
 
 
 --
+-- Name: deck_retention_daily deck_retention_daily_pkey; Type: CONSTRAINT; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE ONLY anki.deck_retention_daily
+    ADD CONSTRAINT deck_retention_daily_pkey PRIMARY KEY (deck_id, captured_on);
+
+
+--
 -- Name: deck_stats_daily deck_stats_daily_pkey; Type: CONSTRAINT; Schema: anki; Owner: postgres
 --
 
@@ -1589,6 +1710,14 @@ ALTER TABLE ONLY anki.deck_stats_daily
 
 ALTER TABLE ONLY anki.deck_subscriptions
     ADD CONSTRAINT deck_subscriptions_pkey PRIMARY KEY (subscription_id);
+
+
+--
+-- Name: deck_webhooks deck_webhooks_pkey; Type: CONSTRAINT; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE ONLY anki.deck_webhooks
+    ADD CONSTRAINT deck_webhooks_pkey PRIMARY KEY (id);
 
 
 --
@@ -1872,6 +2001,14 @@ ALTER TABLE ONLY anki.user_quotas
 
 
 --
+-- Name: webhook_deliveries webhook_deliveries_pkey; Type: CONSTRAINT; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE ONLY anki.webhook_deliveries
+    ADD CONSTRAINT webhook_deliveries_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: device_pair_sessions device_pair_sessions_code_key; Type: CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -2020,6 +2157,20 @@ CREATE INDEX idx_deck_subscriptions_base ON anki.deck_subscriptions USING btree 
 
 
 --
+-- Name: idx_deck_webhooks_deck_id; Type: INDEX; Schema: anki; Owner: postgres
+--
+
+CREATE INDEX idx_deck_webhooks_deck_id ON anki.deck_webhooks USING btree (deck_id);
+
+
+--
+-- Name: idx_deck_webhooks_digest_due; Type: INDEX; Schema: anki; Owner: postgres
+--
+
+CREATE INDEX idx_deck_webhooks_digest_due ON anki.deck_webhooks USING btree (digest_frequency, last_digest_sent_at) WHERE ((enabled = true) AND (digest_frequency <> 'none'::text));
+
+
+--
 -- Name: idx_fields_note_position_reviewed; Type: INDEX; Schema: anki; Owner: postgres
 --
 
@@ -2059,6 +2210,13 @@ CREATE INDEX idx_note_events_note_version_desc ON anki.note_events USING btree (
 --
 
 CREATE INDEX idx_note_inheritance_base_note ON anki.note_inheritance USING btree (base_note_id);
+
+
+--
+-- Name: idx_note_stats_note_id; Type: INDEX; Schema: anki; Owner: postgres
+--
+
+CREATE INDEX idx_note_stats_note_id ON anki.note_stats USING btree (note_id);
 
 
 --
@@ -2136,6 +2294,34 @@ CREATE INDEX idx_tags_search ON anki.tags USING btree (note, reviewed, content);
 --
 
 CREATE INDEX idx_tags_unreviewed ON anki.tags USING btree (commit, note) WHERE (reviewed = false);
+
+
+--
+-- Name: idx_webhook_deliveries_claim; Type: INDEX; Schema: anki; Owner: postgres
+--
+
+CREATE INDEX idx_webhook_deliveries_claim ON anki.webhook_deliveries USING btree (next_attempt_at, id) WHERE (state = 'pending'::text);
+
+
+--
+-- Name: idx_webhook_deliveries_prune; Type: INDEX; Schema: anki; Owner: postgres
+--
+
+CREATE INDEX idx_webhook_deliveries_prune ON anki.webhook_deliveries USING btree (COALESCE(finished_at, created_at)) WHERE (state = ANY (ARRAY['done'::text, 'failed'::text]));
+
+
+--
+-- Name: idx_webhook_deliveries_running; Type: INDEX; Schema: anki; Owner: postgres
+--
+
+CREATE INDEX idx_webhook_deliveries_running ON anki.webhook_deliveries USING btree (claimed_at) WHERE (state = 'running'::text);
+
+
+--
+-- Name: idx_webhook_deliveries_webhook_id; Type: INDEX; Schema: anki; Owner: postgres
+--
+
+CREATE INDEX idx_webhook_deliveries_webhook_id ON anki.webhook_deliveries USING btree (webhook_id);
 
 
 --
@@ -2441,11 +2627,27 @@ ALTER TABLE ONLY anki.decks
 
 
 --
+-- Name: deck_retention_daily deck_retention_daily_deck_id_fkey; Type: FK CONSTRAINT; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE ONLY anki.deck_retention_daily
+    ADD CONSTRAINT deck_retention_daily_deck_id_fkey FOREIGN KEY (deck_id) REFERENCES anki.decks(id) ON DELETE CASCADE;
+
+
+--
 -- Name: deck_stats_daily deck_stats_daily_deck_id_fkey; Type: FK CONSTRAINT; Schema: anki; Owner: postgres
 --
 
 ALTER TABLE ONLY anki.deck_stats_daily
     ADD CONSTRAINT deck_stats_daily_deck_id_fkey FOREIGN KEY (deck_id) REFERENCES anki.decks(id) ON DELETE CASCADE;
+
+
+--
+-- Name: deck_webhooks deck_webhooks_deck_id_fkey; Type: FK CONSTRAINT; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE ONLY anki.deck_webhooks
+    ADD CONSTRAINT deck_webhooks_deck_id_fkey FOREIGN KEY (deck_id) REFERENCES anki.decks(id) ON DELETE CASCADE;
 
 
 --
@@ -2665,22 +2867,6 @@ ALTER TABLE ONLY anki.notetype_field
 
 
 --
--- Name: notes notetype_note_constraint; Type: FK CONSTRAINT; Schema: anki; Owner: postgres
---
-
-ALTER TABLE ONLY anki.notes
-    ADD CONSTRAINT notetype_note_constraint FOREIGN KEY (notetype) REFERENCES anki.notetype(id) ON DELETE CASCADE;
-
-
---
--- Name: notetype notetype_owner_fkey; Type: FK CONSTRAINT; Schema: anki; Owner: postgres
---
-
-ALTER TABLE ONLY anki.notetype
-    ADD CONSTRAINT notetype_owner_fkey FOREIGN KEY (owner) REFERENCES public.users(id) ON DELETE CASCADE;
-
-
---
 -- Name: notetype_media_references notetype_media_references_media_id_fkey; Type: FK CONSTRAINT; Schema: anki; Owner: postgres
 --
 
@@ -2694,6 +2880,22 @@ ALTER TABLE ONLY anki.notetype_media_references
 
 ALTER TABLE ONLY anki.notetype_media_references
     ADD CONSTRAINT notetype_media_references_notetype_id_fkey FOREIGN KEY (notetype_id) REFERENCES anki.notetype(id) ON DELETE CASCADE;
+
+
+--
+-- Name: notes notetype_note_constraint; Type: FK CONSTRAINT; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE ONLY anki.notes
+    ADD CONSTRAINT notetype_note_constraint FOREIGN KEY (notetype) REFERENCES anki.notetype(id) ON DELETE CASCADE;
+
+
+--
+-- Name: notetype notetype_owner_fkey; Type: FK CONSTRAINT; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE ONLY anki.notetype
+    ADD CONSTRAINT notetype_owner_fkey FOREIGN KEY (owner) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --
@@ -2777,6 +2979,14 @@ ALTER TABLE ONLY anki.user_quotas
 
 
 --
+-- Name: webhook_deliveries webhook_deliveries_webhook_id_fkey; Type: FK CONSTRAINT; Schema: anki; Owner: postgres
+--
+
+ALTER TABLE ONLY anki.webhook_deliveries
+    ADD CONSTRAINT webhook_deliveries_webhook_id_fkey FOREIGN KEY (webhook_id) REFERENCES anki.deck_webhooks(id) ON DELETE CASCADE;
+
+
+--
 -- Name: device_pair_sessions device_pair_sessions_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -2812,5 +3022,5 @@ GRANT ALL ON SCHEMA public TO PUBLIC;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict mN9LMJYie2h1lV9nb2Q7OEhpUx6V7FdUk2jEqk7tx2268QA7LWBXLjMyWVKIdxK
+\unrestrict PQAYRWrYJRCRRHxwpWNOigRRUlrhoZRtbSKi6WXi0XKFjewH9OlwhnAzU23aRJO
 
