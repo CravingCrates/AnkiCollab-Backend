@@ -332,6 +332,10 @@ pub async fn get_commit_snapshot(
         let reviewed: bool = row.get::<_, Option<bool>>(6).unwrap_or(false);
         let notetype_id: Option<i64> = row.get(7);
 
+        if is_maintainer_only_or_silent_event(&event_type, old_value.as_ref(), new_value.as_ref()) {
+            continue;
+        }
+
         // Denied new notes are stored with note_id = NULL; parse them from the
         // JSON snapshot and return them separately (not as CommitSnapshotEvent).
         if event_type == "note_denied" {
@@ -342,13 +346,8 @@ pub async fn get_commit_snapshot(
         }
 
         let old_text = summarize_event_text(&event_type, old_value.as_ref(), true);
-        let new_side_value = if new_value.is_none()
-            && (event_type == "field_change_denied" || event_type == "tag_change_denied")
-        {
-            old_value.as_ref()
-        } else {
-            new_value.as_ref()
-        };
+        let new_side_value =
+            select_new_side_value(&event_type, old_value.as_ref(), new_value.as_ref());
         let new_text = summarize_event_text(&event_type, new_side_value, false);
 
         let diff_html = if event_type == "field_updated" {
@@ -508,6 +507,54 @@ pub async fn get_commit_snapshot(
     })
 }
 
+fn is_maintainer_only_or_silent_event(
+    event_type: &str,
+    old_value: Option<&JsonValue>,
+    new_value: Option<&JsonValue>,
+) -> bool {
+    let flag = |v: Option<&JsonValue>, key: &str| -> bool {
+        v.and_then(|j| j.get(key))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+
+    if flag(new_value, "silent") {
+        return true;
+    }
+
+    match event_type {
+        "suggestion_field_edited"
+        | "suggestion_field_added"
+        | "suggestion_field_reverted"
+        | "suggestion_tag_added" => true,
+        "field_updated" => {
+            flag(old_value, "suggestion_update")
+                || flag(new_value, "suggestion_update")
+                || flag(old_value, "suggestion_created")
+                || flag(new_value, "suggestion_created")
+        }
+        "field_removed" => flag(old_value, "suggestion_removed"),
+        "tag_added" | "tag_removed" => flag(new_value, "suggestion"),
+        _ => false,
+    }
+}
+
+fn select_new_side_value<'a>(
+    event_type: &str,
+    old_value: Option<&'a JsonValue>,
+    new_value: Option<&'a JsonValue>,
+) -> Option<&'a JsonValue> {
+    if matches!(
+        event_type,
+        "field_change_denied" | "tag_change_denied" | "suggestion_denied"
+    ) && old_value.is_some()
+    {
+        old_value
+    } else {
+        new_value
+    }
+}
+
 fn extract_position(value: &JsonValue) -> Option<i32> {
     value
         .get("position")
@@ -628,5 +675,93 @@ fn parse_denied_note(json: &JsonValue) -> CommitDeniedNote {
         guid,
         fields,
         tags,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn filters_maintainer_suggestion_edits_and_silent_events() {
+        assert!(is_maintainer_only_or_silent_event(
+            "suggestion_field_edited",
+            None,
+            None
+        ));
+        assert!(is_maintainer_only_or_silent_event(
+            "suggestion_field_added",
+            None,
+            None
+        ));
+        assert!(is_maintainer_only_or_silent_event(
+            "suggestion_field_reverted",
+            None,
+            None
+        ));
+        assert!(is_maintainer_only_or_silent_event(
+            "suggestion_tag_added",
+            None,
+            None
+        ));
+
+        let legacy_field_upd = json!({"suggestion_update": true, "content": "old"});
+        assert!(is_maintainer_only_or_silent_event(
+            "field_updated",
+            Some(&legacy_field_upd),
+            None
+        ));
+
+        let legacy_tag = json!({"content": "bio", "suggestion": true});
+        assert!(is_maintainer_only_or_silent_event(
+            "tag_added",
+            None,
+            Some(&legacy_tag)
+        ));
+
+        let silent_meta = json!({"reason": "internal", "silent": true});
+        assert!(is_maintainer_only_or_silent_event(
+            "field_change_denied",
+            None,
+            Some(&silent_meta)
+        ));
+
+        let public_meta = json!({"reason": "needs source"});
+        assert!(!is_maintainer_only_or_silent_event(
+            "field_change_denied",
+            None,
+            Some(&public_meta)
+        ));
+        assert!(!is_maintainer_only_or_silent_event(
+            "field_updated",
+            Some(&json!({"content": "a"})),
+            Some(&json!({"content": "b"}))
+        ));
+    }
+
+    #[test]
+    fn denied_field_and_tag_summaries_work_with_denial_metadata_in_new_value() {
+        let field_old = json!({
+            "position": 0,
+            "current_content": "Old text",
+            "denied_content": "Proposed text",
+            "had_current": true
+        });
+        let deny_meta = json!({"reason": "Needs citation"});
+        let new_side =
+            select_new_side_value("field_change_denied", Some(&field_old), Some(&deny_meta));
+        assert_eq!(
+            summarize_event_text("field_change_denied", new_side, false).as_deref(),
+            Some("Proposed text")
+        );
+
+        let tag_old = json!({"content": "anatomy", "action": true, "suggestion": true});
+        let tag_new_side =
+            select_new_side_value("tag_change_denied", Some(&tag_old), Some(&deny_meta));
+        assert_eq!(
+            summarize_event_text("tag_change_denied", tag_new_side, false).as_deref(),
+            Some("Denied adding tag #anatomy")
+        );
     }
 }
