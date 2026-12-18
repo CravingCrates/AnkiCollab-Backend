@@ -59,17 +59,16 @@ async fn get_deck_hierarchy_structure(
         .prepare(
             "
         WITH RECURSIVE descendant_decks AS (
-            SELECT id, parent, name, description, crowdanki_uuid, owner
+            SELECT id, parent, name, description, crowdanki_uuid, owner, last_update
             FROM decks WHERE id = $1
             UNION ALL
-            SELECT d.id, d.parent, d.name, d.description, d.crowdanki_uuid, d.owner
-            FROM decks d 
+            SELECT d.id, d.parent, d.name, d.description, d.crowdanki_uuid, d.owner, d.last_update
+            FROM decks d
             INNER JOIN descendant_decks dd ON d.parent = dd.id
         )
         SELECT d.id, d.parent, d.name, d.description, d.crowdanki_uuid, d.owner
         FROM descendant_decks d
-        JOIN decks original_decks ON d.id = original_decks.id
-        WHERE original_decks.last_update > to_timestamp($2, 'YYYY-MM-DD hh24:mi:ss')::timestamptz
+        WHERE d.last_update > to_timestamp($2, 'YYYY-MM-DD hh24:mi:ss')::timestamptz
         ORDER BY d.id
     ",
         )
