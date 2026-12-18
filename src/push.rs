@@ -14,7 +14,8 @@ use crate::cleanser;
 use crate::notetypes::unpack_notetype;
 use crate::structs::{AnkiDeck, Note};
 use crate::suggestion::{
-    get_topmost_deck_by_note_id, history, is_valid_optional_tag, overwrite_note, update_note,
+    get_topmost_deck_by_note_id, history, is_protect_tag, is_valid_optional_tag, overwrite_note,
+    update_note, TagProtection,
 };
 use serde_json::json;
 use tracing::error;
@@ -82,12 +83,13 @@ pub async fn unpack_notes(
         .collect();
 
     let mut protected_fields_cache: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut notetype_field_names_cache: HashMap<String, Vec<(u32, String)>> = HashMap::new();
     let mut max_field_cache: HashMap<String, u32> = HashMap::new();
 
     if !unique_notetype_guids.is_empty() {
         let guids: Vec<&String> = unique_notetype_guids.into_iter().collect();
         let fields_query = "
-            SELECT nt.guid, ntf.position, ntf.protected
+            SELECT nt.guid, ntf.position, ntf.protected, ntf.name
             FROM notetype_field ntf
             JOIN notetype nt ON ntf.notetype = nt.id
             WHERE nt.guid = ANY($1) AND nt.owner = $2";
@@ -97,11 +99,17 @@ pub async fn unpack_notes(
             let guid: String = row.get(0);
             let position: u32 = row.get(1);
             let protected: bool = row.get(2);
+            let name: String = row.get::<_, Option<String>>(3).unwrap_or_default();
 
             max_field_cache
                 .entry(guid.clone())
                 .and_modify(|e| *e = (*e).max(position))
                 .or_insert(position);
+
+            notetype_field_names_cache
+                .entry(guid.clone())
+                .or_default()
+                .push((position, name));
 
             if protected {
                 protected_fields_cache
@@ -239,6 +247,16 @@ pub async fn unpack_notes(
             let protected_fields: &[u32] = protected_fields_cache
                 .get(notetype_guid)
                 .map_or(&[], std::vec::Vec::as_slice);
+            let tag_protection = TagProtection::from_tags(&note.tags);
+            let tag_protected_positions: HashSet<u32> = if tag_protection.has_named_fields() {
+                notetype_field_names_cache
+                    .get(notetype_guid)
+                    .map_or_else(HashSet::new, |fields| {
+                        tag_protection.protected_positions(fields)
+                    })
+            } else {
+                HashSet::new()
+            };
             let max_allowed_position = *max_field_cache.get(notetype_guid).unwrap_or(&0);
 
             // Truncate fields to match notetype constraints (preserving original logic)
@@ -253,7 +271,10 @@ pub async fn unpack_notes(
             // Stream process fields without storing intermediate vectors
             for (i, field_content) in truncated_fields.iter().enumerate() {
                 let i_u32 = i as u32;
-                if protected_fields.contains(&i_u32) || field_content.is_empty() {
+                if protected_fields.contains(&i_u32)
+                    || tag_protection.is_position_protected(i_u32, &tag_protected_positions)
+                    || field_content.is_empty()
+                {
                     continue;
                 }
 
@@ -270,16 +291,24 @@ pub async fn unpack_notes(
             }
 
             // Stream process tags without intermediate storage
-            let mut seen_tags = HashSet::new();
-            for tag_content in &note.tags {
-                let cleaned_tag = cleanser::clean(tag_content);
-                if cleaned_tag.starts_with("AnkiCollab_Optional::")
-                    && !is_valid_optional_tag(&tx, &topmost_deck_id, &cleaned_tag).await?
-                {
-                    continue; // Invalid Optional tag!
-                }
-                if !cleaned_tag.is_empty() && seen_tags.insert(cleaned_tag.clone()) {
-                    tag_data.push((note_id, cleaned_tag));
+            if !tag_protection.protect_tags {
+                let mut seen_tags = HashSet::new();
+                for tag_content in &note.tags {
+                    if is_protect_tag(tag_content) {
+                        continue;
+                    }
+                    let cleaned_tag = cleanser::clean(tag_content);
+                    if is_protect_tag(&cleaned_tag) {
+                        continue;
+                    }
+                    if cleaned_tag.starts_with("AnkiCollab_Optional::")
+                        && !is_valid_optional_tag(&tx, &topmost_deck_id, &cleaned_tag).await?
+                    {
+                        continue; // Invalid Optional tag!
+                    }
+                    if !cleaned_tag.is_empty() && seen_tags.insert(cleaned_tag.clone()) {
+                        tag_data.push((note_id, cleaned_tag));
+                    }
                 }
             }
         }

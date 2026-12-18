@@ -21,6 +21,135 @@ use regex::Regex;
 use serde_json::json;
 use std::sync::Arc; // for constructing history payloads
 
+pub const PROTECT_TAG_PREFIX: &str = "AnkiCollab_Protect";
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+#[must_use]
+pub fn is_protect_tag(tag: &str) -> bool {
+    let trimmed = tag.trim();
+    trimmed.eq_ignore_ascii_case(PROTECT_TAG_PREFIX)
+        || starts_with_ignore_ascii_case(trimmed, "AnkiCollab_Protect::")
+}
+
+#[must_use]
+pub fn strip_protect_tags(tags: &[String]) -> Vec<String> {
+    tags.iter()
+        .filter(|t| !is_protect_tag(t))
+        .cloned()
+        .collect()
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TagProtection {
+    pub protect_all_fields: bool,
+    pub protect_tags: bool,
+    protected_field_names: Vec<String>,
+}
+
+impl TagProtection {
+    #[must_use]
+    pub fn from_tags(tags: &[String]) -> Self {
+        const TAG_PREFIX: &str = "AnkiCollab_Protect::";
+        let mut protection = Self::default();
+
+        for tag in tags {
+            let trimmed = tag.trim();
+            if !starts_with_ignore_ascii_case(trimmed, TAG_PREFIX) {
+                continue;
+            }
+            let field_part = &trimmed[TAG_PREFIX.len()..];
+            if field_part.is_empty() {
+                continue;
+            }
+            if field_part.eq_ignore_ascii_case("all") {
+                protection.protect_all_fields = true;
+                protection.protect_tags = true;
+            } else if field_part.eq_ignore_ascii_case("tags") {
+                protection.protect_tags = true;
+                protection
+                    .protected_field_names
+                    .push(field_part.to_string());
+            } else {
+                protection
+                    .protected_field_names
+                    .push(field_part.to_string());
+            }
+        }
+
+        protection
+    }
+
+    #[must_use]
+    pub fn has_named_fields(&self) -> bool {
+        !self.protect_all_fields && !self.protected_field_names.is_empty()
+    }
+
+    #[must_use]
+    pub fn is_field_protected(&self, field_name: &str) -> bool {
+        if self.protect_all_fields {
+            return true;
+        }
+        let field_lower = field_name.to_lowercase();
+        let field_underscored_lower = field_lower.replace(' ', "_");
+        self.protected_field_names.iter().any(|p| {
+            let p_lower = p.to_lowercase();
+            let p_cleaned_lower = cleanser::clean(p).to_lowercase();
+            let p_ammonia_lower = ammonia::clean(p).to_lowercase();
+            [p_lower, p_cleaned_lower, p_ammonia_lower]
+                .into_iter()
+                .any(|candidate| {
+                    candidate == field_lower
+                        || candidate == field_underscored_lower
+                        || candidate.replace('_', " ") == field_lower
+                })
+        })
+    }
+
+    #[must_use]
+    pub fn protected_positions(&self, notetype_fields: &[(u32, String)]) -> HashSet<u32> {
+        notetype_fields
+            .iter()
+            .filter(|(_, name)| self.is_field_protected(name))
+            .map(|(pos, _)| *pos)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn is_position_protected(&self, position: u32, protected_positions: &HashSet<u32>) -> bool {
+        self.protect_all_fields || protected_positions.contains(&position)
+    }
+}
+
+async fn load_tag_protected_positions<C: tokio_postgres::GenericClient>(
+    client: &C,
+    note_id: i64,
+    tag_protection: &TagProtection,
+) -> Result<HashSet<u32>, Box<dyn std::error::Error + Send + Sync>> {
+    if !tag_protection.has_named_fields() {
+        return Ok(HashSet::new());
+    }
+    let rows = client
+        .query(
+            "SELECT position, name FROM notetype_field WHERE notetype = (SELECT notetype FROM notes WHERE id = $1)",
+            &[&note_id],
+        )
+        .await?;
+    let fields: Vec<(u32, String)> = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get::<_, u32>(0),
+                r.get::<_, Option<String>>(1).unwrap_or_default(),
+            )
+        })
+        .collect();
+    Ok(tag_protection.protected_positions(&fields))
+}
+
 // --- Embedded minimal history module (mirrors main backend note_history) ---
 pub mod history {
     use serde_json::Value as JsonValue;
@@ -292,8 +421,9 @@ async fn force_overwrite_tag(
 
     let new_content: Vec<String> = new_content
         .iter()
+        .filter(|item| !is_protect_tag(item))
         .map(|item| cleanser::clean(item))
-        .filter(|item| !item.is_empty())
+        .filter(|item| !item.is_empty() && !is_protect_tag(item))
         .collect();
 
     let old_tags_set: HashSet<&str> = old_tags.iter().map(String::as_str).collect();
@@ -408,8 +538,9 @@ async fn check_tag(
 
     let new_content: Vec<String> = new_content
         .iter()
+        .filter(|item| !is_protect_tag(item))
         .map(|item| cleanser::clean(item))
-        .filter(|item| !item.is_empty())
+        .filter(|item| !item.is_empty() && !is_protect_tag(item))
         .collect();
 
     let old_tags_set: HashSet<&str> = old_tags.iter().map(String::as_str).collect();
@@ -566,6 +697,8 @@ async fn route_inherited_field_suggestions(
     req_ip: &str,
     local_commit: i32,
     base_commit: Option<i32>,
+    tag_protection: &TagProtection,
+    protected_positions: &HashSet<u32>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Batch inserts with validation against notetype_field (protected=false and valid position)
     let mut base_pos: Vec<u32> = Vec::new();
@@ -602,6 +735,9 @@ async fn route_inherited_field_suggestions(
     for (idx, raw) in note.fields.iter().enumerate() {
         let pos = idx as i32; // How bad am I at coding
         let upos = idx as u32;
+        if tag_protection.is_position_protected(upos, protected_positions) {
+            continue;
+        }
         let cleaned = cleanser::clean(raw);
         if cleaned.is_empty() {
             continue;
@@ -663,7 +799,7 @@ async fn route_inherited_field_suggestions(
 
 async fn suggest_inherited_tags(
     client: &mut SharedConn,
-    note: &Note,
+    tags: &[String],
     subscriber_note_id: i64,
     base_note_id: i64,
     req_ip: &str,
@@ -694,7 +830,12 @@ async fn suggest_inherited_tags(
         .map(|r| r.get::<_, String>(0))
         .collect();
     // Desired set from client payload (cleaned)
-    let desired_set: HashSet<String> = note.tags.iter().map(|t| cleanser::clean(t)).collect();
+    let desired_set: HashSet<String> = tags
+        .iter()
+        .filter(|t| !is_protect_tag(t))
+        .map(|t| cleanser::clean(t))
+        .filter(|t| !t.is_empty() && !is_protect_tag(t))
+        .collect();
 
     // No-overlap rule: if a tag exists on base and locally, prefer base; if the user still wants the tag,
     // schedule removal of the local duplicate.
@@ -808,7 +949,11 @@ pub async fn overwrite_note(
         return Ok("note not found or deleted".into()); // Because its been marked as deleted
     }
 
+    let tag_protection = TagProtection::from_tags(&note.tags);
+    let filtered_tags = strip_protect_tags(&note.tags);
+
     let tx = client.transaction().await?;
+    let protected_positions = load_tag_protected_positions(&tx, n_id, &tag_protection).await?;
 
     // Capture existing reviewed fields BEFORE overwrite (position -> content)
     let existing_rows = tx
@@ -857,6 +1002,9 @@ pub async fn overwrite_note(
         .enumerate()
         .map(|(i, field)| (i as u32, field))
     {
+        if tag_protection.is_position_protected(i, &protected_positions) {
+            continue;
+        }
         let content = cleanser::clean(field);
         if content.trim().is_empty() {
             tx.execute(&delete_field_q, &[&n_id, &i]).await?;
@@ -993,16 +1141,18 @@ pub async fn overwrite_note(
     }
 
     // force tag changes
-    force_overwrite_tag(
-        client,
-        n_id,
-        &note.tags,
-        req_ip,
-        commit,
-        true,
-        actor_user_id,
-    )
-    .await?;
+    if !tag_protection.protect_tags {
+        force_overwrite_tag(
+            client,
+            n_id,
+            &filtered_tags,
+            req_ip,
+            commit,
+            true,
+            actor_user_id,
+        )
+        .await?;
+    }
 
     Ok(format!(
         "Updating the existing card {n_id:?} with the new information!"
@@ -1046,6 +1196,11 @@ pub async fn update_note(
         n_r_q[0].get(0)
     };
 
+    let tag_protection = TagProtection::from_tags(&note.tags);
+    let filtered_tags = strip_protect_tags(&note.tags);
+    let protected_positions =
+        load_tag_protected_positions(&**client, n_id, &tag_protection).await?;
+
     // Inheritance-aware routing
     let inh = get_inheritance_info(client, n_id).await;
     let inh = match inh {
@@ -1054,9 +1209,15 @@ pub async fn update_note(
     };
     if let Some((base_note_id, subscribed_fields)) = inh {
         // Lazily create base commit if any field routes to base
-        let needs_base_commit = match &subscribed_fields {
-            None => true,
-            Some(v) => !v.is_empty(),
+        let needs_base_commit = if tag_protection.protect_all_fields {
+            false
+        } else {
+            match &subscribed_fields {
+                None => true,
+                Some(v) => v
+                    .iter()
+                    .any(|&pos| pos >= 0 && !protected_positions.contains(&(pos as u32))),
+            }
         };
         // Propagate original author and subscriber deck name to forwarded commit
         let committing_user: Option<i32> = match client
@@ -1168,18 +1329,25 @@ pub async fn update_note(
             None // Fallback: if base commit creation failed, route all to local
         };
 
-        route_inherited_field_suggestions(
-            client,
-            note,
-            n_id,
-            base_note_id,
-            subscribed_fields.as_ref(),
-            req_ip,
-            commit,
-            base_commit_id,
-        )
-        .await?;
-        suggest_inherited_tags(client, note, n_id, base_note_id, req_ip, commit).await?;
+        if !tag_protection.protect_all_fields {
+            route_inherited_field_suggestions(
+                client,
+                note,
+                n_id,
+                base_note_id,
+                subscribed_fields.as_ref(),
+                req_ip,
+                commit,
+                base_commit_id,
+                &tag_protection,
+                &protected_positions,
+            )
+            .await?;
+        }
+        if !tag_protection.protect_tags {
+            suggest_inherited_tags(client, &filtered_tags, n_id, base_note_id, req_ip, commit)
+                .await?;
+        }
     } else {
         let tx = client.transaction().await?;
 
@@ -1203,6 +1371,9 @@ pub async fn update_note(
                 .enumerate()
                 .map(|(i, field)| (i as u32, field))
             {
+                if tag_protection.is_position_protected(i, &protected_positions) {
+                    continue;
+                }
                 let content = cleanser::clean(field);
                 if !field.is_empty()
                     || !tx
@@ -1239,6 +1410,9 @@ pub async fn update_note(
                 .enumerate()
                 .map(|(i, field)| (i as u32, field))
             {
+                if tag_protection.is_position_protected(i, &protected_positions) {
+                    continue;
+                }
                 if field.is_empty() {
                     tx.execute(&delete_field_q, &[&n_id, &i]).await?;
                 } else {
@@ -1274,21 +1448,31 @@ pub async fn update_note(
 
         tx.commit().await?;
 
-        if note_reviewed {
-            // Check tags for changes
-            check_tag(client, n_id, &note.tags, req_ip, commit).await?;
-        } else {
-            // force tag changes, if the note is unreviewed but keep the old commit id so all changes are kept in the same commit
-            // Gamble that there is only one commit per unreviewed note. should be the case beecause who other than the creator would change it?
-            let get_old_commit = client.query("SELECT commit FROM tags WHERE note = $1 AND reviewed = false ORDER BY commit ASC LIMIT 1", &[&n_id],).await?;
-            let old_commit_id = if get_old_commit.is_empty() {
-                commit // No idea how this could happen, so we just use the current one as a fallback
+        if !tag_protection.protect_tags {
+            if note_reviewed {
+                // Check tags for changes
+                check_tag(client, n_id, &filtered_tags, req_ip, commit).await?;
             } else {
-                get_old_commit[0].get(0)
-            };
-            // No actor_user_id available in this context (update_note), so pass None
-            force_overwrite_tag(client, n_id, &note.tags, req_ip, old_commit_id, false, None)
+                // force tag changes, if the note is unreviewed but keep the old commit id so all changes are kept in the same commit
+                // Gamble that there is only one commit per unreviewed note. should be the case beecause who other than the creator would change it?
+                let get_old_commit = client.query("SELECT commit FROM tags WHERE note = $1 AND reviewed = false ORDER BY commit ASC LIMIT 1", &[&n_id],).await?;
+                let old_commit_id = if get_old_commit.is_empty() {
+                    commit // No idea how this could happen, so we just use the current one as a fallback
+                } else {
+                    get_old_commit[0].get(0)
+                };
+                // No actor_user_id available in this context (update_note), so pass None
+                force_overwrite_tag(
+                    client,
+                    n_id,
+                    &filtered_tags,
+                    req_ip,
+                    old_commit_id,
+                    false,
+                    None,
+                )
                 .await?;
+            }
         }
     }
 
@@ -1653,4 +1837,135 @@ pub async fn make(
     }
 
     Ok("Success".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn is_protect_tag_matches_exact_and_scoped_variants() {
+        assert!(is_protect_tag("AnkiCollab_Protect"));
+        assert!(is_protect_tag("ankicollab_protect"));
+        assert!(is_protect_tag("  AnkiCollab_Protect  "));
+        assert!(is_protect_tag("AnkiCollab_Protect::Front"));
+        assert!(is_protect_tag("ankicollab_protect::Extra_Info"));
+        assert!(is_protect_tag("AnkiCollab_Protect::All"));
+        assert!(is_protect_tag("AnkiCollab_Protect::Tags"));
+        assert!(is_protect_tag("AnkiCollab_Protect::"));
+
+        assert!(!is_protect_tag("AnkiCollab_ProtectXXX::Front"));
+        assert!(!is_protect_tag("Other::AnkiCollab_Protect::Front"));
+        assert!(!is_protect_tag("AnkiCollab_Personal::MyTag"));
+        assert!(!is_protect_tag("AnkiCollab_Optional::Group::Tag"));
+        assert!(!is_protect_tag("leech"));
+    }
+
+    #[test]
+    fn strip_protect_tags_removes_all_protect_variants_and_keeps_others() {
+        let input = s(&[
+            "topic::anatomy",
+            "AnkiCollab_Protect",
+            "AnkiCollab_Protect::Front",
+            "ankicollab_protect::All",
+            "AnkiCollab_Protect::Tags",
+            "AnkiCollab_Optional::HighYield::Tag1",
+            "AnkiCollab_Personal::Mine",
+            "AnkiCollab_ProtectXXX::Lookalike",
+        ]);
+        assert_eq!(
+            strip_protect_tags(&input),
+            s(&[
+                "topic::anatomy",
+                "AnkiCollab_Optional::HighYield::Tag1",
+                "AnkiCollab_Personal::Mine",
+                "AnkiCollab_ProtectXXX::Lookalike",
+            ])
+        );
+    }
+
+    #[test]
+    fn tag_protection_named_fields_and_matching_rules() {
+        let tags = s(&[
+            "AnkiCollab_Protect::Front",
+            "ankicollab_protect::extra_info",
+            "AnkiCollab_Protect::My_Field",
+            "AnkiCollab_Protect::My_Field_2",
+            "AnkiCollab_Protect::Übung_Text",
+            "AnkiCollab_Protect::Q_&_A",
+            "regular-tag",
+        ]);
+        let protection = TagProtection::from_tags(&tags);
+
+        assert!(!protection.protect_all_fields);
+        assert!(!protection.protect_tags);
+        assert!(protection.has_named_fields());
+
+        let fields = vec![
+            (0, "Front".to_string()),
+            (1, "Extra Info".to_string()),
+            (2, "My_Field".to_string()),
+            (3, "My_Field 2".to_string()),
+            (4, "Übung Text".to_string()),
+            (5, "Q &amp; A".to_string()),
+            (6, "Back".to_string()),
+        ];
+
+        assert!(protection.is_field_protected("front"));
+        assert!(protection.is_field_protected("Extra Info"));
+        assert!(protection.is_field_protected("My_Field"));
+        assert!(protection.is_field_protected("My_Field 2"));
+        assert!(protection.is_field_protected("Übung Text"));
+        assert!(protection.is_field_protected("Q &amp; A"));
+        assert!(!protection.is_field_protected("Back"));
+
+        let positions = protection.protected_positions(&fields);
+        assert_eq!(positions, HashSet::from([0, 1, 2, 3, 4, 5]));
+        assert!(protection.is_position_protected(0, &positions));
+        assert!(!protection.is_position_protected(6, &positions));
+    }
+
+    #[test]
+    fn tag_protection_all_protects_all_fields_and_tags() {
+        for tag in ["AnkiCollab_Protect::All", "ankicollab_protect::all"] {
+            let protection = TagProtection::from_tags(&s(&[tag]));
+            assert!(protection.protect_all_fields);
+            assert!(protection.protect_tags);
+            assert!(!protection.has_named_fields());
+            assert!(protection.is_field_protected("AnyField"));
+            assert!(protection.is_position_protected(42, &HashSet::new()));
+        }
+    }
+
+    #[test]
+    fn tag_protection_tags_protects_tags_and_literal_tags_field_only() {
+        for tag in ["AnkiCollab_Protect::Tags", "ankicollab_protect::tags"] {
+            let protection = TagProtection::from_tags(&s(&[tag]));
+            assert!(!protection.protect_all_fields);
+            assert!(protection.protect_tags);
+            assert!(protection.has_named_fields());
+            assert!(!protection.is_field_protected("Front"));
+            assert!(protection.is_field_protected("Tags"));
+
+            let fields = vec![(0, "Front".to_string()), (1, "Tags".to_string())];
+            assert_eq!(protection.protected_positions(&fields), HashSet::from([1]));
+        }
+    }
+
+    #[test]
+    fn tag_protection_bare_and_empty_suffix_protect_nothing() {
+        let protection = TagProtection::from_tags(&s(&[
+            "AnkiCollab_Protect",
+            "AnkiCollab_Protect::",
+            "AnkiCollab_ProtectXXX::Front",
+        ]));
+        assert!(!protection.protect_all_fields);
+        assert!(!protection.protect_tags);
+        assert!(!protection.has_named_fields());
+        assert!(!protection.is_field_protected("Front"));
+    }
 }
