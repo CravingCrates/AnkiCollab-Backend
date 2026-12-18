@@ -13,7 +13,7 @@ use crate::{
         NotetypeTemplate,
     },
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use database::SharedConn;
 
@@ -96,29 +96,32 @@ pub async fn get_notetype_templates(
 
 use serde_json::from_str;
 
-pub async fn get_notetypes(client: &SharedConn, notes: &Vec<Note>, owner: i32) -> Vec<Notetype> {
+pub async fn get_notetypes(client: &SharedConn, notes: &[Note], owner: i32) -> Vec<Notetype> {
+    if notes.is_empty() {
+        return Vec::new();
+    }
+
     let mut notetype_guids = HashSet::new();
 
     for note in notes {
-        notetype_guids.insert(note.note_model_uuid.clone());
+        notetype_guids.insert(note.note_model_uuid.as_str());
     }
 
-    let notetype_guids_vec: Vec<&str> = notetype_guids
-        .iter()
-        .map(std::string::String::as_str)
-        .collect();
+    let notetype_guids_vec: Vec<&str> = notetype_guids.into_iter().collect();
 
     let stmt = client
-        .prepare("
-        SELECT id, guid, css, latex_post, latex_pre, latex_svg, name, type, original_stock_kind, sortf, req 
+        .prepare(
+            "
+        SELECT id, guid, css, latex_post, latex_pre, latex_svg, name, type, original_stock_kind, sortf, req
         FROM notetype n1
         WHERE guid = any($1) AND (
-            owner = $2 OR 
+            owner = $2 OR
             NOT EXISTS (
                 SELECT 1 FROM notetype n2 WHERE n2.guid = n1.guid AND n2.owner = $2
             )
         )
-        ")
+        ",
+        )
         .await
         .expect("Error preparing statement");
 
@@ -126,6 +129,70 @@ pub async fn get_notetypes(client: &SharedConn, notes: &Vec<Note>, owner: i32) -
         .query(&stmt, &[&notetype_guids_vec, &owner])
         .await
         .expect("Error executing query");
+
+    if rows.is_empty() {
+        return Vec::new();
+    }
+
+    let nt_ids: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
+
+    let field_rows = client
+        .query(
+            "SELECT notetype, description, font, name, ord, rtl, size, sticky, anki_id, tag
+             FROM notetype_field
+             WHERE notetype = ANY($1)
+             ORDER BY notetype, position",
+            &[&nt_ids],
+        )
+        .await
+        .expect("Error executing statement");
+
+    let mut fields_by_nt: HashMap<i64, Vec<NotetypeField>> = HashMap::with_capacity(nt_ids.len());
+    for row in field_rows {
+        let nt_id: i64 = row.get(0);
+        fields_by_nt.entry(nt_id).or_default().push(NotetypeField {
+            description: row.get::<_, Option<String>>(1).unwrap_or_default(),
+            font: row.get::<_, Option<String>>(2).unwrap_or_default(),
+            name: row.get::<_, Option<String>>(3).unwrap_or_default(),
+            ord: row.get::<_, Option<i32>>(4).unwrap_or_default(),
+            rtl: row.get::<_, Option<bool>>(5).unwrap_or_default(),
+            size: row.get::<_, Option<i32>>(6).unwrap_or_default(),
+            sticky: row.get::<_, Option<bool>>(7).unwrap_or_default(),
+            id: row.get(8),
+            tag: row.get(9),
+        });
+    }
+
+    let template_rows = client
+        .query(
+            "SELECT notetype, qfmt, afmt, bqfmt, bafmt, bfont, bsize, name, anki_id, ord
+             FROM notetype_template
+             WHERE notetype = ANY($1)
+             ORDER BY notetype, position",
+            &[&nt_ids],
+        )
+        .await
+        .expect("Error executing statement");
+
+    let mut templates_by_nt: HashMap<i64, Vec<NotetypeTemplate>> =
+        HashMap::with_capacity(nt_ids.len());
+    for row in template_rows {
+        let nt_id: i64 = row.get(0);
+        templates_by_nt
+            .entry(nt_id)
+            .or_default()
+            .push(NotetypeTemplate {
+                qfmt: row.get::<_, Option<String>>(1).unwrap_or_default(),
+                afmt: row.get::<_, Option<String>>(2).unwrap_or_default(),
+                bqfmt: row.get::<_, Option<String>>(3).unwrap_or_default(),
+                bafmt: row.get::<_, Option<String>>(4).unwrap_or_default(),
+                bfont: row.get::<_, Option<String>>(5).unwrap_or_default(),
+                bsize: row.get::<_, Option<i32>>(6).unwrap_or_default(),
+                name: row.get::<_, Option<String>>(7).unwrap_or_default(),
+                id: row.get(8),
+                ord: row.get::<_, Option<i32>>(9).unwrap_or_default(),
+            });
+    }
 
     let mut notetypes = Vec::with_capacity(rows.len());
 
@@ -147,12 +214,12 @@ pub async fn get_notetypes(client: &SharedConn, notes: &Vec<Note>, owner: i32) -
         notetypes.push(Notetype {
             crowdanki_uuid: guid,
             css,
-            flds: get_notetype_fields(client, id).await,
+            flds: fields_by_nt.remove(&id).unwrap_or_default(),
             latex_post,
             latex_pre,
             latex_svg,
             name,
-            tmpls: get_notetype_templates(client, id).await,
+            tmpls: templates_by_nt.remove(&id).unwrap_or_default(),
             type_,
             original_stock_kind,
             req,
