@@ -116,7 +116,6 @@ async fn register_token_use(
 ) -> Result<(), (StatusCode, String)> {
     let mut cache = state.cache_token_replay_cache.lock().await;
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    cache.retain(|_, (expiry, _)| *expiry >= now);
 
     match cache.entry(token.to_string()) {
         Entry::Occupied(mut entry) => {

@@ -54,9 +54,15 @@ pub fn start_token_cleanup_task(state: Arc<AppState>) {
         loop {
             interval.tick().await;
 
-            let mut cache = state.media_token_replay_cache.lock().await;
             let now = OffsetDateTime::now_utc().unix_timestamp();
-            cache.retain(|_, (expiry, _)| *expiry >= now);
+            {
+                let mut cache = state.media_token_replay_cache.lock().await;
+                cache.retain(|_, (expiry, _)| *expiry >= now);
+            }
+            {
+                let mut cache = state.cache_token_replay_cache.lock().await;
+                cache.retain(|_, (expiry, _)| *expiry >= now);
+            }
         }
     });
 }
@@ -432,18 +438,13 @@ fn validate_hash(hash: &str) -> Result<(), (StatusCode, String)> {
     Ok(())
 }
 
-async fn register_token_use(
-    state: &Arc<AppState>,
+fn record_token_use_in_cache(
+    cache: &mut std::collections::HashMap<String, (i64, u8)>,
     token: &str,
+    now: i64,
     exp: i64,
     max_uses: u8,
 ) -> Result<(), (StatusCode, String)> {
-    let mut cache = state.media_token_replay_cache.lock().await;
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-
-    // Clean up expired tokens
-    cache.retain(|_, (expiry, _)| *expiry >= now);
-
     match cache.entry(token.to_string()) {
         Entry::Occupied(mut entry) => {
             let (entry_expiry, uses) = entry.get_mut();
@@ -465,6 +466,17 @@ async fn register_token_use(
     Ok(())
 }
 
+async fn register_token_use(
+    state: &Arc<AppState>,
+    token: &str,
+    exp: i64,
+    max_uses: u8,
+) -> Result<(), (StatusCode, String)> {
+    let mut cache = state.media_token_replay_cache.lock().await;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    record_token_use_in_cache(&mut cache, token, now, exp, max_uses)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UploadQuery {
@@ -483,4 +495,31 @@ pub(crate) struct UploadResponse {
     hash: String,
     media_id: i64,
     batch_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn record_token_use_enforces_max_uses_and_resets_expired() {
+        let mut cache = HashMap::new();
+        cache.insert("stale".to_string(), (50, 2));
+
+        assert!(record_token_use_in_cache(&mut cache, "tok", 100, 200, 2).is_ok());
+        assert!(record_token_use_in_cache(&mut cache, "tok", 100, 200, 2).is_ok());
+        assert_eq!(
+            record_token_use_in_cache(&mut cache, "tok", 100, 200, 2)
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Once expired, the same key resets cleanly without requiring inline retain().
+        assert!(record_token_use_in_cache(&mut cache, "tok", 201, 300, 2).is_ok());
+        assert_eq!(cache.get("tok"), Some(&(300, 1)));
+        // Unrelated entries are left untouched until the periodic sweep.
+        assert!(cache.contains_key("stale"));
+    }
 }
