@@ -329,6 +329,12 @@ pub async fn update_media_references_for_note(
     client: &mut SharedConn,
     note_id: i64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Only stale references are ever removed here; skip reading fields when none exist.
+    let existing_refs = get_existing_references(client, note_id).await?;
+    if existing_refs.is_empty() {
+        return Ok(());
+    }
+
     // Get all field content for the note
     let fields = get_note_fields(client, note_id).await?;
 
@@ -339,32 +345,19 @@ pub async fn update_media_references_for_note(
         all_references.extend(refs);
     }
 
-    // Get existing references
-    let existing_refs = get_existing_references(client, note_id).await?;
+    let to_remove: Vec<String> = existing_refs.difference(&all_references).cloned().collect();
 
-    // Calculate differences
-    let to_add: HashSet<_> = all_references.difference(&existing_refs).cloned().collect();
-    let to_remove: HashSet<_> = existing_refs.difference(&all_references).cloned().collect();
-
-    if to_add.is_empty() && to_remove.is_empty() {
+    if to_remove.is_empty() {
         return Ok(());
     }
 
-    let tx = client.transaction().await?;
-
-    // to_add should be empty, bc the media gets uploaded upon submission. We can't do anything about missing media here, so we'll just log it.
-
-    // Remove old references
-    for filename in &to_remove {
-        tx.execute(
-            "DELETE FROM media_references 
-            WHERE note_id = $1 AND file_name = $2",
-            &[&note_id, &filename],
+    // Remove old references in a single atomic statement
+    client
+        .execute(
+            "DELETE FROM media_references WHERE note_id = $1 AND file_name = ANY($2)",
+            &[&note_id, &to_remove],
         )
         .await?;
-    }
-
-    tx.commit().await?;
 
     Ok(())
 }
