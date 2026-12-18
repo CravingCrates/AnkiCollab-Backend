@@ -95,6 +95,8 @@ pub struct NoteModelFieldInfo {
 #[derive(Serialize, Deserialize)]
 pub struct NoteModel {
     pub id: i64,
+    #[serde(default)]
+    pub guid: String,
     pub fields: Vec<NoteModelFieldInfo>,
     pub name: String,
 }
@@ -643,5 +645,33 @@ mod tests {
         let missing_nt: MediaMissingFile = serde_json::from_str(json_nt).unwrap();
         assert_eq!(missing_nt.note_id, 0);
         assert_eq!(missing_nt.notetype_id, Some(34));
+    }
+
+    #[test]
+    fn note_model_guid_is_optional_and_round_trips() {
+        let legacy_json =
+            r#"{"id":1,"fields":[{"id":10,"name":"Extra","protected":true}],"name":"Basic"}"#;
+        let legacy: NoteModel = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.id, 1);
+        assert_eq!(legacy.guid, "");
+        assert_eq!(legacy.name, "Basic");
+        assert_eq!(legacy.fields.len(), 1);
+
+        let with_guid = NoteModel {
+            id: 2,
+            guid: "nt-guid-123".to_string(),
+            fields: vec![NoteModelFieldInfo {
+                id: 20,
+                name: "Notes".to_string(),
+                protected: true,
+            }],
+            name: "Cloze".to_string(),
+        };
+        let encoded = serde_json::to_string(&with_guid).unwrap();
+        let decoded: NoteModel = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.id, 2);
+        assert_eq!(decoded.guid, "nt-guid-123");
+        assert_eq!(decoded.name, "Cloze");
+        assert_eq!(decoded.fields.len(), 1);
     }
 }

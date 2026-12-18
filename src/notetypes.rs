@@ -249,25 +249,28 @@ pub async fn pull_protected_fields(
         FROM notes n
         JOIN subdecks d ON d.id = n.deck
     )
-    SELECT DISTINCT nt.id, nt.name, ntf.id, ntf.name, ntf.protected
+    SELECT DISTINCT nt.id, nt.name, nt.guid, ntf.id, ntf.name, ntf.protected, ntf.position
     FROM filtered_notes fn
     JOIN notetype nt ON nt.id = fn.notetype
     JOIN notetype_field ntf ON ntf.notetype = nt.id AND ntf.protected = true
+    ORDER BY nt.id, ntf.position
     ";
     let rows = client.query(query, &[&human_hash]).await?;
 
     let mut note_models = Vec::new();
     let mut current_note_model = NoteModel {
         id: 0,
+        guid: String::new(),
         fields: Vec::new(),
         name: String::new(),
     };
     for row in rows {
         let notetype_id: i64 = row.get(0);
         let notetype_name: String = row.get::<_, Option<String>>(1).unwrap_or_default();
-        let notetype_field_id: i64 = row.get(2);
-        let notetype_field_name: String = row.get::<_, Option<String>>(3).unwrap_or_default();
-        let notetype_field_protected: bool = row.get::<_, Option<bool>>(4).unwrap_or_default();
+        let notetype_guid: String = row.get::<_, Option<String>>(2).unwrap_or_default();
+        let notetype_field_id: i64 = row.get(3);
+        let notetype_field_name: String = row.get::<_, Option<String>>(4).unwrap_or_default();
+        let notetype_field_protected: bool = row.get::<_, Option<bool>>(5).unwrap_or_default();
 
         let current_note_model_id = current_note_model.id;
         if current_note_model_id == 0 || current_note_model_id != notetype_id {
@@ -277,6 +280,7 @@ pub async fn pull_protected_fields(
             }
             current_note_model = NoteModel {
                 id: notetype_id,
+                guid: notetype_guid,
                 fields: Vec::new(),
                 name: notetype_name.clone(),
             };
