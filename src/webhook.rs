@@ -99,6 +99,28 @@ pub async fn enqueue_suggestion_submitted(
         return;
     };
 
+    let has_hooks_sql = if force_overwrite {
+        "SELECT EXISTS (
+             SELECT 1 FROM anki.deck_webhooks
+             WHERE deck_id = $1 AND enabled = true AND on_direct_push = true
+         )"
+    } else {
+        "SELECT EXISTS (
+             SELECT 1 FROM anki.deck_webhooks
+             WHERE deck_id = $1 AND enabled = true AND on_suggestion_submitted = true
+         )"
+    };
+
+    match client.query_one(has_hooks_sql, &[&root_id]).await {
+        Ok(row) if !row.get::<_, bool>(0) => return,
+        Ok(_) => {}
+        Err(err) if is_undefined_table(&err) => return,
+        Err(err) => {
+            tracing::warn!(error = %err, commit_id, "Failed to check submission webhooks");
+            return;
+        }
+    }
+
     let (event_type, check_sql, insert_sql) = if force_overwrite {
         (
             "direct_push",
