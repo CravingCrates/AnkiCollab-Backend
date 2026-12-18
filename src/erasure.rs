@@ -152,7 +152,7 @@ pub async fn schedule(
     match inserted {
         Some(row) => {
             let job_id: Uuid = row.get(0);
-            tracing::info!(
+            tracing::debug!(
                 job_id = %job_id,
                 user_id,
                 deck_hash = %deck_hash,
@@ -161,7 +161,7 @@ pub async fn schedule(
             );
         }
         None => {
-            tracing::info!(
+            tracing::debug!(
                 user_id,
                 deck_hash = %deck_hash,
                 event = "erasure_requested",
@@ -517,7 +517,7 @@ pub async fn process_pending_jobs(db_state: &Arc<AppState>) -> usize {
             Ok(deleted_rows) => match mark_done(db_state, job.id).await {
                 Ok(true) => {
                     completed += 1;
-                    tracing::info!(
+                    tracing::debug!(
                         job_id = %job.id,
                         user_id = job.user_id,
                         deck_hash = %job.deck_hash,
