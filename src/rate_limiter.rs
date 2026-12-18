@@ -7,7 +7,7 @@
 )]
 
 use axum::http::StatusCode;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -218,46 +218,80 @@ impl RateLimiter {
         &self,
         db_client: &mut SharedConn,
     ) -> Result<(), tokio_postgres::Error> {
-        let mut quotas = self.user_quotas.lock().await;
-        let now = OffsetDateTime::now_utc();
+        const CHUNK_SIZE: usize = 5_000;
 
-        let mut stale_user_ids = Vec::new();
-
-        for (user_id, quota) in quotas.iter() {
-            let storage_used = quota.storage_used.load(Ordering::Relaxed);
-            let upload_count = quota.upload_count.load(Ordering::Relaxed);
-            let download_count = quota.download_count.load(Ordering::Relaxed);
-
-            // Use a subquery to only insert/update if user exists, avoiding FK violation errors in Postgres logs
-            let rows_affected = db_client
-                .execute(
-                    "INSERT INTO user_quotas (user_id, storage_used, upload_count, download_count, last_reset) 
-                     SELECT $1, $2, $3, $4, $5
-                     WHERE EXISTS (SELECT 1 FROM users WHERE id = $1)
-                     ON CONFLICT (user_id) 
-                     DO UPDATE SET 
-                        storage_used = $2, 
-                        upload_count = $3, 
-                        download_count = $4,
-                        last_reset = $5",
-                    &[
+        let snapshot: Vec<(i32, i64, i32, i32)> = {
+            let quotas = self.user_quotas.lock().await;
+            quotas
+                .iter()
+                .map(|(&user_id, quota)| {
+                    (
                         user_id,
-                        &(storage_used as i64),
-                        &(upload_count as i32),
-                        &(download_count as i32),
+                        quota.storage_used.load(Ordering::Relaxed) as i64,
+                        quota.upload_count.load(Ordering::Relaxed) as i32,
+                        quota.download_count.load(Ordering::Relaxed) as i32,
+                    )
+                })
+                .collect()
+        };
+
+        if snapshot.is_empty() {
+            return Ok(());
+        }
+
+        let now = OffsetDateTime::now_utc();
+        let mut persisted_ids = HashSet::with_capacity(snapshot.len());
+
+        for chunk in snapshot.chunks(CHUNK_SIZE) {
+            let mut user_ids = Vec::with_capacity(chunk.len());
+            let mut storage_used = Vec::with_capacity(chunk.len());
+            let mut upload_counts = Vec::with_capacity(chunk.len());
+            let mut download_counts = Vec::with_capacity(chunk.len());
+
+            for &(uid, storage, uploads, downloads) in chunk {
+                user_ids.push(uid);
+                storage_used.push(storage);
+                upload_counts.push(uploads);
+                download_counts.push(downloads);
+            }
+
+            // Join against users to only insert/update existing users, avoiding FK violation errors in Postgres logs
+            let rows = db_client
+                .query(
+                    "INSERT INTO user_quotas (user_id, storage_used, upload_count, download_count, last_reset)
+                     SELECT u.user_id, u.storage_used, u.upload_count, u.download_count, $5
+                     FROM UNNEST($1::int[], $2::bigint[], $3::int[], $4::int[])
+                          AS u(user_id, storage_used, upload_count, download_count)
+                     JOIN users usr ON usr.id = u.user_id
+                     ON CONFLICT (user_id)
+                     DO UPDATE SET
+                        storage_used = EXCLUDED.storage_used,
+                        upload_count = EXCLUDED.upload_count,
+                        download_count = EXCLUDED.download_count,
+                        last_reset = EXCLUDED.last_reset
+                     RETURNING user_id",
+                    &[
+                        &user_ids,
+                        &storage_used,
+                        &upload_counts,
+                        &download_counts,
                         &now,
                     ],
                 )
                 .await?;
 
-            // If no rows were affected, the user doesn't exist anymore - mark as stale
-            if rows_affected == 0 {
-                stale_user_ids.push(*user_id);
+            for row in rows {
+                persisted_ids.insert(row.get::<_, i32>(0));
             }
         }
 
-        for user_id in stale_user_ids {
-            quotas.remove(&user_id);
+        let snapshotted_ids: Vec<i32> = snapshot.iter().map(|&(uid, _, _, _)| uid).collect();
+        let stale_user_ids = stale_user_ids_from_snapshot(&snapshotted_ids, &persisted_ids);
+        if !stale_user_ids.is_empty() {
+            let mut quotas = self.user_quotas.lock().await;
+            for user_id in stale_user_ids {
+                quotas.remove(&user_id);
+            }
         }
         Ok(())
     }
@@ -666,6 +700,42 @@ pub struct UserQuotaInfo {
     pub storage_percent: f64,
     pub uploads_today: u32,
     pub downloads_today: u32,
+}
+
+fn stale_user_ids_from_snapshot(snapshotted_ids: &[i32], persisted_ids: &HashSet<i32>) -> Vec<i32> {
+    snapshotted_ids
+        .iter()
+        .copied()
+        .filter(|uid| !persisted_ids.contains(uid))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_user_ids_returns_only_missing_snapshotted_ids() {
+        let snapshotted = vec![1, 2, 3, 4];
+        let persisted: HashSet<i32> = [1, 3, 99].into_iter().collect();
+        let stale = stale_user_ids_from_snapshot(&snapshotted, &persisted);
+        assert_eq!(stale, vec![2, 4]);
+    }
+
+    #[test]
+    fn stale_user_ids_handles_empty_and_all_persisted() {
+        let empty_persisted = HashSet::new();
+        assert_eq!(
+            stale_user_ids_from_snapshot(&[], &empty_persisted),
+            Vec::<i32>::new()
+        );
+
+        let all_persisted: HashSet<i32> = [10, 20].into_iter().collect();
+        assert_eq!(
+            stale_user_ids_from_snapshot(&[10, 20], &all_persisted),
+            Vec::<i32>::new()
+        );
+    }
 }
 
 // ======== Admin Endpoints ========
