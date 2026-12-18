@@ -366,6 +366,12 @@ const UPDATE_RETENTION_SQL: &str = "
     WHERE d.id = computed.deck_id
 ";
 
+const CLEAR_LEARNER_COUNT_SQL: &str = "
+    UPDATE decks
+    SET stats_learner_count = NULL
+    WHERE id = ANY($1::bigint[])
+";
+
 async fn claim_next(db_state: &Arc<AppState>) -> Result<Option<ErasureJob>, AppError> {
     let client = db_state
         .db_pool
@@ -383,8 +389,44 @@ fn level_buckets(pairs: impl IntoIterator<Item = (i64, i32)>) -> Vec<Vec<i64>> {
     levels.into_values().collect()
 }
 
+async fn clear_cached_learner_counts(
+    tx: &mut tokio_postgres::Transaction<'_>,
+    deck_ids: &[i64],
+) -> Result<(), AppError> {
+    if deck_ids.is_empty() {
+        return Ok(());
+    }
+
+    let sp = tx
+        .savepoint("clear_learner_counts")
+        .await
+        .map_err(|err| AppError::db_query("erasure_worker", err))?;
+
+    match sp.execute(CLEAR_LEARNER_COUNT_SQL, &[&deck_ids]).await {
+        Ok(_) => sp
+            .commit()
+            .await
+            .map_err(|err| AppError::db_query("erasure_worker", err)),
+        Err(err)
+            if err
+                .code()
+                .is_some_and(|code| *code == tokio_postgres::error::SqlState::UNDEFINED_COLUMN) =>
+        {
+            sp.rollback()
+                .await
+                .map_err(|rb_err| AppError::db_query("erasure_worker", rb_err))?;
+            tracing::warn!(
+                error = %err,
+                "decks.stats_learner_count missing; skipping cached learner count invalidation"
+            );
+            Ok(())
+        }
+        Err(err) => Err(AppError::db_query("erasure_worker", err)),
+    }
+}
+
 async fn refresh_deck_aggregates(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &mut tokio_postgres::Transaction<'_>,
     deleted_note_ids: &[i64],
 ) -> Result<(), AppError> {
     let rows = tx
@@ -392,7 +434,10 @@ async fn refresh_deck_aggregates(
         .await
         .map_err(|err| AppError::db_query("erasure_worker", err))?;
 
-    for deck_ids in level_buckets(rows.iter().map(|row| (row.get(0), row.get(1)))) {
+    let pairs: Vec<(i64, i32)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+    let all_deck_ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+
+    for deck_ids in level_buckets(pairs) {
         tx.execute(UPDATE_NOTE_COUNT_SQL, &[&deck_ids])
             .await
             .map_err(|err| AppError::db_query("erasure_worker", err))?;
@@ -402,7 +447,7 @@ async fn refresh_deck_aggregates(
             .map_err(|err| AppError::db_query("erasure_worker", err))?;
     }
 
-    Ok(())
+    clear_cached_learner_counts(tx, &all_deck_ids).await
 }
 
 async fn execute(db_state: &Arc<AppState>, job: &ErasureJob) -> Result<usize, AppError> {
@@ -447,7 +492,7 @@ async fn execute(db_state: &Arc<AppState>, job: &ErasureJob) -> Result<usize, Ap
             .await
             .map_err(|err| AppError::db_query("erasure_worker", err))?;
         recalculate_notes(&mut tx, &deleted_note_ids).await?;
-        refresh_deck_aggregates(&tx, &deleted_note_ids).await?;
+        refresh_deck_aggregates(&mut tx, &deleted_note_ids).await?;
     }
 
     tx.commit()
@@ -590,5 +635,12 @@ mod tests {
         assert!(legacy.contains(
             "INSERT INTO calculated_stats (note_id, sample_size, retention, lapses, reps)"
         ));
+    }
+
+    #[test]
+    fn clear_learner_count_sql_clears_cached_column() {
+        assert!(CLEAR_LEARNER_COUNT_SQL.contains("UPDATE decks"));
+        assert!(CLEAR_LEARNER_COUNT_SQL.contains("stats_learner_count = NULL"));
+        assert!(CLEAR_LEARNER_COUNT_SQL.contains("ANY($1::bigint[])"));
     }
 }
