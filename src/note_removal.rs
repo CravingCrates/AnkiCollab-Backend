@@ -68,27 +68,18 @@ pub async fn new(
 
     let tx = client.transaction().await?;
 
-    let note_id_req = tx
-        .prepare("SELECT id FROM notes WHERE guid = $1 AND deck = ANY($2) LIMIT 1")
-        .await?;
-    let removal_req = tx
-        .prepare("INSERT INTO card_deletion_suggestions (note, creator_ip, commit) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
-        .await?;
-
-    for guid in guids {
-        let rows = tx.query(&note_id_req, &[&guid, &subdecks]).await?;
-
-        if rows.is_empty() {
-            continue;
-        }
-
-        let note_id: Option<i64> = rows.first().map(|row| row.get(0));
-
-        if note_id.is_none() {
-            continue;
-        }
-
-        let result = tx.execute(&removal_req, &[&note_id, &ip, &commit_id]).await;
+    if !guids.is_empty() {
+        let result = tx
+            .execute(
+                "INSERT INTO card_deletion_suggestions (note, creator_ip, commit)
+                 SELECT DISTINCT ON (n.guid) n.id, $3, $4
+                 FROM notes n
+                 WHERE n.guid = ANY($1) AND n.deck = ANY($2)
+                 ORDER BY n.guid, n.id
+                 ON CONFLICT DO NOTHING",
+                &[&guids, &subdecks, &ip, &commit_id],
+            )
+            .await;
 
         if let Err(err) = result {
             tx.rollback().await?;
